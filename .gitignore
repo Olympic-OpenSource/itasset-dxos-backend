@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# AI & Vector DB local data / models
+ollama_data/
+qdrant_data/
+*.gguf
+
+# IDE files
+.vscode/
+.idea/
