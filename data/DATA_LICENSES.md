@@ -1,0 +1,33 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Hồ sơ Nguồn gốc & Giấy phép Dữ liệu Mở (`DATA_LICENSES.md`)
+
+Tài liệu khai báo minh bạch nguồn gốc, đường dẫn gốc, giấy phép và quy tắc chuẩn hóa cho toàn bộ bộ dữ liệu mở trong `/data/processed/` và `/data/raw/` của dự án **ITAsset & FinOps DX-OS (OLP PMNM 2026)**.
+
+## 1. Danh mục nguồn dữ liệu mở
+
+| Tệp đầu ra | Nguồn gốc | Tổ chức phát hành | URL gốc | Giấy phép | Phạm vi sử dụng |
+|---|---|---|---|---|---|
+| `data/processed/server_traces_sample.csv` | **Azure Public Dataset v1** (`vmtable.csv.gz`) | Microsoft Research | https://github.com/Azure/AzurePublicDataset/releases/download/dataset-v1/trace_data_vmtable_vmtable.csv.gz | **CC-BY 4.0** | Lọc 100 VM chạy liên tục 18–30 ngày (gồm 20 VM nhàn rỗi `CPU < 5%`) tạo chuỗi telemetry `cpu_utilization_percent` và `memory_utilization_percent`. |
+| `data/processed/cloud_pricing.csv` *(AWS)* | **Vantage Cloud Pricing** (`ec2instances.info`) | Vantage (`vantage-sh`) | https://instances.vantage.sh/instances.json | **MIT** | Bảng giá 2.756 cấu hình AWS Linux On-Demand tại 3 vùng `ap-southeast-1`, `us-east-1`, `eu-west-1` (`vcpu <= 64`). |
+| `data/processed/cloud_pricing.csv` *(Azure)* | **Azure Retail Prices API** | Microsoft Azure | https://prices.azure.com/api/retail/prices | Công khai (Public Pricing API) | Bổ sung 10 dòng giá Linux Pay-As-You-Go cho 7 SKU Azure khớp 100% cấu hình của 100 VM trong trace (`eastus`, `southeastasia`). |
+| `data/processed/saas_catalog.csv` | **Bảng giá niêm yết công khai của 10 nhà cung cấp SaaS** | GitLab, Figma, Atlassian, Salesforce, Notion, Microsoft, JetBrains, Datadog, Linear, Zoom | Xem từng URL tại cột `pricing_url` trong `saas_catalog.csv` | Dữ liệu giá niêm yết công khai | Tham chiếu đơn giá SaaS theo seat/tháng (`monthly_cost_per_user`) để phát hiện bản quyền lãng phí. |
+
+## 2. Quy tắc ánh xạ cấu hình & giá (Chống mồ côi Bẫy 2)
+Mỗi máy ảo trong `server_traces_sample.csv` được gán `provider=azure`, `region=eastus` và `instance_type` khớp chính xác cặp `(vcpu, memory_gb)` từ dữ liệu gốc Azure Public Dataset v1:
+
+| `(vcpu, memory_gb)` gốc | `instance_type` (`cloud_pricing.csv`) | `hourly_price` (USD, `eastus`) | `monthly_price` (USD = `hourly * 730`) |
+|---|---|---|---|
+| `(1, 0.75)` | `Standard_A0` | `0.0200` | `14.60` |
+| `(1, 1.75)` | `Standard_A1` | `0.0600` | `43.80` |
+| `(2, 3.50)` | `Standard_A2` | `0.1200` | `87.60` |
+| `(4, 7.00)` | `Standard_A3` | `0.2400` | `175.20` |
+| `(8, 14.00)` | `Standard_A4` | `0.4800` | `350.40` |
+| `(4, 28.00)` | `Standard_D12_v2` | `0.3710` | `270.83` |
+| `(8, 56.00)` | `Standard_D13_v2` | `0.7410` | `540.93` |
+
+## 3. Trích dẫn học thuật (Theo điều khoản CC-BY 4.0)
+> Eli Cortez, Anand Bonde, Alexandre Muzio, Mark Russinovich, Marcus Fontoura, and Ricardo Bianchini. *"Resource Central: Understanding and Predicting Workloads for Improved Resource Management in Large Cloud Platforms"*, Proceedings of the 26th Symposium on Operating Systems Principles (SOSP '17), October 2017.
+
+## 4. Cam kết 0 PII (Zero Personally Identifiable Information)
+- Toàn bộ định danh máy ảo từ Azure Public Dataset đã được ẩn danh sẵn bằng hàm băm từ nguồn phát hành; dự án chuẩn hóa thành mã kỹ thuật `az-vm-001` .. `az-vm-100`.
+- Không chứa họ tên thật, email cá nhân, số điện thoại, địa chỉ IP nội bộ, khóa bí mật hay bất kỳ dữ liệu định danh cá nhân (PII) nào trong `/data/`.
