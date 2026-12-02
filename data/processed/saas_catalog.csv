@@ -1,0 +1,11 @@
+saas_name,vendor,category,plan_tier,billing_cycle,monthly_price_per_seat_usd,currency,pricing_url
+GitLab,GitLab Inc.,DevOps & SCM,Premium,monthly,29.0,USD,https://about.gitlab.com/pricing/
+Figma,Figma Inc.,UI/UX Design,Organization,monthly,45.0,USD,https://www.figma.com/pricing/
+Jira Software,Atlassian,Project Management,Standard,monthly,8.6,USD,https://www.atlassian.com/software/jira/pricing
+Slack,Salesforce,Team Messaging,Pro,monthly,8.75,USD,https://slack.com/pricing
+Notion,Notion Labs,Knowledge Base,Business,monthly,18.0,USD,https://www.notion.so/pricing
+GitHub,Microsoft,DevOps & SCM,Enterprise,monthly,21.0,USD,https://github.com/pricing
+JetBrains All Products Pack,JetBrains,Developer IDE,Commercial,monthly,28.9,USD,https://www.jetbrains.com/all/buy/
+Datadog,Datadog Inc.,Observability,Pro (per host),monthly,15.0,USD,https://www.datadoghq.com/pricing/
+Linear,Linear Orbit,Issue Tracking,Plus,monthly,14.0,USD,https://linear.app/pricing
+Zoom,Zoom Video Communications,Video Conferencing,Business,monthly,21.99,USD,https://zoom.us/pricing
