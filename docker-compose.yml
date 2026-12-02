@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: Apache-2.0
+
+networks:
+  dxos-net:
+    name: dxos-net
+    external: true
+
+services:
+  itasset-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: itasset-backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-changeme_internal_api_token}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-itasset_dxos}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-app_user}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-changeme_postgres_app_password}
+      KEYCLOAK_URL: ${KEYCLOAK_URL:-http://keycloak:8080}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-itasset-core}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-backend-service}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-changeme_keycloak_client_secret}
+      N8N_WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://n8n:5678/webhook/itasset-events}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-changeme_n8n_webhook_secret}
+      PLUGIN_IAM_URL: ${PLUGIN_IAM_URL:-http://plugin-iam-lifecycle:8001}
+      PLUGIN_INFRA_URL: ${PLUGIN_INFRA_URL:-http://plugin-infra-provisioner:8002}
+      PLUGIN_FINOPS_URL: ${PLUGIN_FINOPS_URL:-http://plugin-finops-ai:8003}
+      DIRECT_PLUGIN_DISPATCH: ${DIRECT_PLUGIN_DISPATCH:-false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - dxos-net
+
+  plugin-iam-lifecycle:
+    build:
+      context: ./plugins/iam-lifecycle
+      dockerfile: Dockerfile
+    container_name: itasset-plugin-iam-lifecycle
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      KEYCLOAK_URL: ${KEYCLOAK_URL:-http://keycloak:8080}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-itasset-core}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-backend-service}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-changeme_keycloak_client_secret}
+      KEYCLOAK_ADMIN_USER: ${KEYCLOAK_ADMIN_USER:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-changeme_keycloak_admin_password}
+      KEYCLOAK_AUTH_MODE: ${KEYCLOAK_AUTH_MODE:-client_credentials}
+      BACKEND_BASE_URL: ${BACKEND_BASE_URL:-http://itasset-backend:8000}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-changeme_internal_api_token}
+      N8N_ALERT_WEBHOOK_URL: ${N8N_ALERT_WEBHOOK_URL:-}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-changeme_n8n_webhook_secret}
+    depends_on:
+      itasset-backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks:
+      - dxos-net
+
+  plugin-infra-provisioner:
+    build:
+      context: ./plugins/infra-provisioner
+      dockerfile: Dockerfile
+    container_name: itasset-plugin-infra-provisioner
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      BACKEND_BASE_URL: ${BACKEND_BASE_URL:-http://itasset-backend:8000}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-changeme_internal_api_token}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-nginx:alpine}
+      SANDBOX_NETWORK: ${SANDBOX_NETWORK:-dxos-net}
+      SWEEP_INTERVAL_SECONDS: ${SWEEP_INTERVAL_SECONDS:-60}
+    depends_on:
+      itasset-backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks:
+      - dxos-net
