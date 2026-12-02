@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+      - "feat/**"
+      - "data/**"
+  pull_request:
+    branches:
+      - dev
+      - main
+
+jobs:
+  validate-backend:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check SPDX Apache-2.0 headers
+        run: bash scripts/check_spdx.sh
+
+      - name: Set up Python 3.12 (with pip cache)
+        if: hashFiles('requirements.txt') != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Python 3.12 (without pip cache)
+        if: hashFiles('requirements.txt') == ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt pytest
+          else
+            pip install pytest
+          fi
+
+      - name: Run pytest
+        run: |
+          if [ -d tests ]; then
+            pytest -v
+          else
+            echo "Skipping pytest: tests/ directory not found."
+          fi
+
+      - name: Validate Docker Compose configuration
+        run: |
+          if [ -f .env.example ] && [ ! -f .env ]; then
+            cp .env.example .env
+          fi
+          if [ -f docker-compose.yml ]; then
+            docker compose config -q
+          else
+            echo "Skipping docker compose config: docker-compose.yml not found."
+          fi
+
+      - name: Build Docker images (no push)
+        run: |
+          if [ -f Dockerfile ]; then
+            echo "Building root Dockerfile..."
+            docker build -t itasset-backend:ci .
+          else
+            echo "Skipping root Dockerfile: not found."
+          fi
+
+          for plugin_dir in plugins/*/; do
+            if [ -f "${plugin_dir}Dockerfile" ]; then
+              plugin_name="$(basename "${plugin_dir}")"
+              echo "Building plugin image: ${plugin_name}"
+              docker build -t "itasset-plugin-${plugin_name}:ci" "${plugin_dir}"
+            fi
+          done
