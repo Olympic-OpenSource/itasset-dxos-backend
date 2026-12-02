@@ -1,0 +1,11 @@
+app_name,license_type,monthly_cost_per_user,currency,vendor
+Datadog,Pro,15.00,USD,Datadog Inc.
+Figma Enterprise,Enterprise,75.00,USD,Figma Inc.
+GitHub Enterprise,Enterprise,21.00,USD,Microsoft
+GitLab,Premium,29.00,USD,GitLab Inc.
+JetBrains All Products Pack,Commercial,28.90,USD,JetBrains
+Jira Software,Premium,15.00,USD,Atlassian
+Linear,Plus,14.00,USD,Linear Orbit
+Notion,Business,18.00,USD,Notion Labs
+Slack,Pro,8.75,USD,Salesforce
+Zoom,Business,21.99,USD,Zoom Video Communications
