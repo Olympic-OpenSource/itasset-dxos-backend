@@ -1,0 +1,269 @@
+{
+  "GET /api/v1/assets": {
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": "cccccccc-cccc-cccc-cccc-ccccccccccc1",
+          "asset_tag": "ENG-VM-01",
+          "name": "Eng Sandbox Existing",
+          "asset_type": "vm",
+          "status": "PROVISIONED",
+          "serial_or_external_id": "dxos-sb-212763f5",
+          "department_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+          "assigned_to": "11111111-1111-1111-1111-111111111111",
+          "specs": {
+            "cpu": 1,
+            "memory_mb": 512,
+            "ttl_days": 7,
+            "container_id": "212763f5b109",
+            "expires_at": "2026-12-09T10:00:00Z"
+          },
+          "monthly_cost": 25.0,
+          "currency": "USD",
+          "purchased_at": null,
+          "created_at": "2026-12-02T02:30:00Z",
+          "updated_at": "2026-12-02T02:30:00Z"
+        }
+      ],
+      "count": 1
+    }
+  },
+  "POST /api/v1/assets": {
+    "request_body": {
+      "asset_tag": "AST-ENG-099",
+      "name": "Build Runner Node",
+      "asset_type": "vm",
+      "department_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      "monthly_cost": 35.0,
+      "specs": {
+        "cpu": 2,
+        "memory_mb": 2048
+      },
+      "status": "AVAILABLE",
+      "currency": "USD"
+    },
+    "status": 201,
+    "response": {
+      "id": "e1111111-1111-1111-1111-111111111111",
+      "asset_tag": "AST-ENG-099",
+      "name": "Build Runner Node",
+      "asset_type": "vm",
+      "status": "AVAILABLE",
+      "department_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      "assigned_to": null,
+      "specs": {
+        "cpu": 2,
+        "memory_mb": 2048
+      },
+      "monthly_cost": 35.0,
+      "currency": "USD",
+      "created_at": "2026-12-02T10:55:00Z",
+      "updated_at": "2026-12-02T10:55:00Z",
+      "audit_hash": "a1b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef"
+    },
+    "error_duplicate_409": {
+      "status": 409,
+      "response": {
+        "detail": "Asset with asset_tag 'AST-ENG-099' already exists"
+      }
+    }
+  },
+  "GET /api/v1/users": {
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "keycloak_sub": "0f621b1d-81d7-4d33-b4da-1c680fbfcc62",
+          "username": "staff01",
+          "email": "staff01@itasset.local",
+          "full_name": "Staff User",
+          "role": "Staff",
+          "department_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+          "department_code": "ENG",
+          "department_name": "Engineering",
+          "is_active": true,
+          "active_asset_count": 2,
+          "created_at": "2026-12-02T02:30:00Z",
+          "updated_at": "2026-12-02T02:30:00Z"
+        }
+      ],
+      "count": 1
+    }
+  },
+  "GET /api/v1/requests": {
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": "2852370b-a5bd-4772-8d7a-d403fb17cfd7",
+          "requester_id": "11111111-1111-1111-1111-111111111111",
+          "department_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+          "asset_id": null,
+          "request_type": "sandbox",
+          "requested_specs": {
+            "asset_name": "eng-e2e-sb",
+            "cpu": 0.5,
+            "memory_mb": 128,
+            "ttl_days": 3,
+            "estimated_monthly_cost": 10.63
+          },
+          "justification": "Integration testing API",
+          "status": "PENDING",
+          "approver_id": null,
+          "approved_at": null,
+          "created_at": "2026-12-02T02:30:10Z",
+          "updated_at": "2026-12-02T02:30:10Z"
+        }
+      ],
+      "count": 1
+    }
+  },
+  "POST /api/v1/requests": {
+    "request_body": {
+      "asset_type": "sandbox",
+      "asset_name": "eng-e2e-sb",
+      "spec": {
+        "cpu": 0.5,
+        "memory_mb": 128
+      },
+      "ttl_days": 3,
+      "reason": "Integration testing API"
+    },
+    "status": 201,
+    "response": {
+      "id": "2852370b-a5bd-4772-8d7a-d403fb17cfd7",
+      "status": "PENDING",
+      "estimated_monthly_cost": 10.63,
+      "audit_hash": "c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef1234",
+      "webhook": {
+        "status": "sent",
+        "http_status": 200
+      }
+    },
+    "error_poka_yoke_422": {
+      "status": 422,
+      "examples": [
+        {
+          "detail": "Poka-yoke: ttl_days must be > 0 and <= 14 days"
+        },
+        {
+          "detail": "Poka-yoke: spec.cpu must be > 0 and <= 4 vCPU"
+        },
+        {
+          "detail": "Poka-yoke: spec.memory_mb must be > 0 and <= 4096 MB"
+        },
+        {
+          "detail": "Poka-yoke: reason must not be empty and must be at least 5 characters"
+        },
+        {
+          "detail": "Poka-yoke: department budget exceeded (current=$180.00 + estimated=$45.00 > limit=$200.00)"
+        }
+      ]
+    }
+  },
+  "POST /api/v1/requests/{request_id}/decision": {
+    "request_body": {
+      "action": "APPROVE",
+      "comment": "Approved for sprint sandbox"
+    },
+    "status": 200,
+    "response": {
+      "request_id": "2852370b-a5bd-4772-8d7a-d403fb17cfd7",
+      "status": "APPROVED",
+      "asset_id": "cd769d35-b246-4d87-bdb1-ae7fb1c817f3",
+      "audit_hash": "e5f678901234567890abcdef1234567890abcdef1234567890abcdef12345678",
+      "webhook": {
+        "status": "sent",
+        "http_status": 200
+      },
+      "direct_plugin_dispatch": null
+    },
+    "error_idempotent_409": {
+      "status": 409,
+      "response": {
+        "detail": "Request 2852370b-a5bd-4772-8d7a-d403fb17cfd7 already processed with status 'APPROVED'"
+      }
+    }
+  },
+  "POST /api/v1/hr/offboard/{user_id}": {
+    "request_body": {
+      "reason": "Employee resigned",
+      "effective_date": "2026-12-02"
+    },
+    "status": 200,
+    "response": {
+      "status": "initiated",
+      "target_user_id": "staff01",
+      "target_username": "staff01",
+      "audit_hash": "91dd8e1c15fa7644e1b894e88f75a4fee470e1debb0baf032a4f13487318c32a",
+      "webhook": {
+        "status": "sent",
+        "http_status": 200
+      },
+      "direct_plugin_dispatch": null
+    }
+  },
+  "GET /api/v1/audit/trail": {
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 15,
+          "event_id": "f0000000-0000-0000-0000-000000000015",
+          "asset_id": "cd769d35-b246-4d87-bdb1-ae7fb1c817f3",
+          "actor_id": "5e5cf43d-ccef-43c4-890a-b729a719a6c6",
+          "actor_username": "lead01",
+          "action": "ASSET_REQUEST_APPROVED",
+          "entity_type": "asset_request",
+          "entity_id": "2852370b-a5bd-4772-8d7a-d403fb17cfd7",
+          "payload": {
+            "action": "APPROVE",
+            "comment": "Approved for sprint sandbox"
+          },
+          "prev_hash": "89578a894a032766d6064d80591961b4b82a23fac3128b1f3cfd0e12f0176148",
+          "current_hash": "d75b5b0b37d61d83980ea97c57a4400bbb10f7148c6c80a1d7497476194a6e31",
+          "created_at": "2026-12-02T02:30:25Z"
+        }
+      ],
+      "count": 1
+    }
+  },
+  "GET /api/v1/audit/verify": {
+    "status": 200,
+    "response": {
+      "valid": true,
+      "total_records": 15,
+      "broken_ids": [],
+      "last_hash": "d75b5b0b37d61d83980ea97c57a4400bbb10f7148c6c80a1d7497476194a6e31"
+    }
+  },
+  "GET /api/v1/finops/status": {
+    "status": 200,
+    "response_offline": {
+      "online": false,
+      "total_savings_usd": 0,
+      "items": []
+    },
+    "response_online": {
+      "online": true,
+      "total_savings_usd": 30.0,
+      "items": [
+        {
+          "id": "dddddddd-dddd-dddd-dddd-dddddddddddd",
+          "asset_id": "cccccccc-cccc-cccc-cccc-ccccccccccc2",
+          "recommendation_type": "IDLE_TERMINATE",
+          "current_monthly_cost": 30.0,
+          "estimated_monthly_savings": 30.0,
+          "confidence_score": 0.94,
+          "rationale": "CPU < 2% for 14 days",
+          "ai_model": "qwen2.5:1.5b",
+          "status": "OPEN",
+          "created_at": "2026-12-02T02:30:00Z",
+          "resolved_at": null
+        }
+      ]
+    }
+  }
+}

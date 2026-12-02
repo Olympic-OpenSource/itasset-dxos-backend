@@ -11,8 +11,9 @@ from typing import Any, Literal, Optional
 import httpx
 import psycopg
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, status
+from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.auth import AuthContext, apply_rls_context, get_auth_context, get_pg_dsn
 
@@ -75,6 +76,24 @@ class CreateAssetRequest(BaseModel):
 class RequestDecisionBody(BaseModel):
     action: Literal["APPROVE", "REJECT"]
     comment: Optional[str] = ""
+
+
+class InternalRequestDecisionBody(BaseModel):
+    action: Literal["APPROVE", "REJECT"]
+    comment: Optional[str] = ""
+    approver_username: Optional[str] = None
+
+
+class CreateAssetBody(BaseModel):
+    asset_tag: str
+    name: str
+    asset_type: str
+    department_id: str
+    monthly_cost: float = Field(default=0.0, ge=0)
+    assigned_to: Optional[str] = None
+    specs: dict[str, Any] = Field(default_factory=dict)
+    status: str = "AVAILABLE"
+    currency: str = "USD"
 
 
 class OffboardRequestBody(BaseModel):
@@ -238,6 +257,168 @@ def list_assets(
     return {"items": items, "count": len(items)}
 
 
+@app.post("/api/v1/assets", status_code=status.HTTP_201_CREATED)
+def create_asset(
+    body: CreateAssetBody,
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Create a new IT asset directly (IT_Admin only) with duplicate check and audit entry."""
+    if auth.role != "IT_Admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only IT_Admin can create assets directly",
+        )
+
+    dept_uuid = _as_uuid_or_none(body.department_id)
+    if not dept_uuid:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid department_id UUID",
+        )
+
+    assigned_uuid: Optional[str] = None
+    if body.assigned_to is not None:
+        assigned_uuid = _as_uuid_or_none(body.assigned_to)
+        if not assigned_uuid:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid assigned_to UUID",
+            )
+
+    normalized_status = (body.status or "AVAILABLE").strip().upper()
+    normalized_currency = (body.currency or "USD").strip().upper()
+
+    with psycopg.connect(get_pg_dsn(), autocommit=False, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            apply_rls_context(cur, auth)
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO assets (
+                        asset_tag, name, asset_type, status, department_id,
+                        assigned_to, specs, monthly_cost, currency
+                    )
+                    VALUES (%s, %s, %s, %s, %s::UUID, %s::UUID, %s::JSONB, %s, %s)
+                    RETURNING id::TEXT, asset_tag, name, asset_type, status,
+                              department_id::TEXT, assigned_to::TEXT, specs,
+                              monthly_cost::FLOAT, currency, created_at, updated_at
+                    """,
+                    (
+                        body.asset_tag.strip(),
+                        body.name.strip(),
+                        body.asset_type.strip(),
+                        normalized_status,
+                        dept_uuid,
+                        assigned_uuid,
+                        psycopg.types.json.Jsonb(body.specs or {}),
+                        body.monthly_cost,
+                        normalized_currency,
+                    ),
+                )
+                created = cur.fetchone()
+            except pg_errors.UniqueViolation as exc:
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Asset with asset_tag '{body.asset_tag}' already exists",
+                ) from exc
+            except pg_errors.ForeignKeyViolation as exc:
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Referenced department_id or assigned_to user does not exist",
+                ) from exc
+
+            new_asset_id = created["id"]
+            cur.execute(
+                """
+                INSERT INTO asset_audit_trail (
+                    asset_id, actor_id, actor_username, action, entity_type, entity_id, payload
+                )
+                VALUES (%s::UUID, %s::UUID, %s, %s, %s, %s, %s::JSONB)
+                RETURNING current_hash
+                """,
+                (
+                    new_asset_id,
+                    auth.user_id,
+                    auth.username,
+                    "ASSET_CREATED",
+                    "asset",
+                    new_asset_id,
+                    psycopg.types.json.Jsonb(
+                        {
+                            "asset_tag": created["asset_tag"],
+                            "name": created["name"],
+                            "asset_type": created["asset_type"],
+                            "status": created["status"],
+                            "department_id": created["department_id"],
+                            "monthly_cost": created["monthly_cost"],
+                        }
+                    ),
+                ),
+            )
+            audit_hash = cur.fetchone()["current_hash"]
+        conn.commit()
+
+    return {**created, "audit_hash": audit_hash}
+
+
+# 1b. Users Directory (Role-scoped for Offboarding & Team Views)
+@app.get("/api/v1/users")
+def list_users(
+    is_active: Optional[bool] = Query(default=None),
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """List users joined with departments and active_asset_count under strict RBAC."""
+    with psycopg.connect(get_pg_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            apply_rls_context(cur, auth)
+
+            query = """
+                SELECT u.id::TEXT,
+                       u.keycloak_sub,
+                       u.username,
+                       u.email,
+                       u.full_name,
+                       u.role,
+                       u.department_id::TEXT,
+                       d.code AS department_code,
+                       d.name AS department_name,
+                       u.is_active,
+                       COUNT(a.id)::INT AS active_asset_count,
+                       u.created_at,
+                       u.updated_at
+                  FROM users u
+                  LEFT JOIN departments d ON d.id = u.department_id
+                  LEFT JOIN assets a ON a.assigned_to = u.id AND a.status <> 'REVOKED'
+                 WHERE TRUE
+            """
+            params: list[Any] = []
+
+            if auth.role in ("IT_Admin", "FinOps"):
+                pass
+            elif auth.role == "Lead":
+                if not auth.department_id:
+                    return {"items": [], "count": 0}
+                query += " AND u.department_id = %s::UUID"
+                params.append(auth.department_id)
+            else:
+                if not auth.user_id:
+                    return {"items": [], "count": 0}
+                query += " AND u.id = %s::UUID"
+                params.append(auth.user_id)
+
+            if is_active is not None:
+                query += " AND u.is_active = %s"
+                params.append(is_active)
+
+            query += " GROUP BY u.id, d.code, d.name ORDER BY u.username ASC"
+            cur.execute(query, params)
+            items = cur.fetchall()
+
+    return {"items": items, "count": len(items)}
+
+
 # 2. Asset Requests & Poka-yoke Guardrails
 @app.get("/api/v1/requests")
 def list_requests(
@@ -380,18 +561,16 @@ def create_request(
     }
 
 
-# 3. Request Decision (APPROVE / REJECT)
-@app.post("/api/v1/requests/{request_id}/decision")
-def decide_request(
+# 3. Request Decision (APPROVE / REJECT) - Shared Core Logic
+def _process_request_decision(
     request_id: str,
-    body: RequestDecisionBody,
-    auth: AuthContext = Depends(get_auth_context),
+    action: Literal["APPROVE", "REJECT"],
+    comment: str,
+    rls_role: str,
+    rls_department_id: Optional[str],
+    actor_id: Optional[str],
+    actor_username: str,
 ) -> dict[str, Any]:
-    if auth.role not in ("Lead", "IT_Admin"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only Lead or IT_Admin can approve or reject asset requests",
-        )
     req_uuid = _as_uuid_or_none(request_id)
     if not req_uuid:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request_id UUID")
@@ -401,7 +580,8 @@ def decide_request(
 
     with psycopg.connect(get_pg_dsn(), autocommit=False, row_factory=dict_row) as conn:
         with conn.cursor() as cur:
-            apply_rls_context(cur, auth)
+            cur.execute("SELECT set_config('app.current_role', %s, true)", (rls_role,))
+            cur.execute("SELECT set_config('app.current_department_id', %s, true)", (rls_department_id or "",))
 
             cur.execute(
                 """
@@ -423,17 +603,17 @@ def decide_request(
                     detail=f"Request {request_id} already processed with status '{req_row['status']}'",
                 )
 
-            new_status = "APPROVED" if body.action == "APPROVE" else "REJECTED"
+            new_status = "APPROVED" if action == "APPROVE" else "REJECTED"
             linked_asset_id = req_row["asset_id"]
             specs = req_row["requested_specs"] or {}
 
-            if body.action == "APPROVE" and not linked_asset_id:
+            if action == "APPROVE" and not linked_asset_id:
                 cur.execute(
                     "SELECT username FROM users WHERE id = %s::UUID",
                     (req_row["requester_id"],),
                 )
                 requester_row = cur.fetchone()
-                owner_username = requester_row["username"] if requester_row else auth.username
+                owner_username = requester_row["username"] if requester_row else actor_username
                 asset_name = specs.get("asset_name") or f"Sandbox-{request_id[:8]}"
                 asset_tag = f"AST-{request_id[:8].upper()}"
 
@@ -477,7 +657,7 @@ def decide_request(
                        updated_at = NOW()
                  WHERE id = %s::UUID
                 """,
-                (new_status, linked_asset_id, auth.user_id, req_uuid),
+                (new_status, linked_asset_id, actor_id, req_uuid),
             )
 
             cur.execute(
@@ -490,12 +670,12 @@ def decide_request(
                 """,
                 (
                     linked_asset_id,
-                    auth.user_id,
-                    auth.username,
+                    actor_id,
+                    actor_username,
                     f"ASSET_REQUEST_{new_status}",
                     "asset_request",
                     request_id,
-                    psycopg.types.json.Jsonb({"action": body.action, "comment": body.comment or ""}),
+                    psycopg.types.json.Jsonb({"action": action, "comment": comment}),
                 ),
             )
             audit_hash = cur.fetchone()["current_hash"]
@@ -503,12 +683,12 @@ def decide_request(
 
     webhook_res = None
     plugin_res = None
-    if body.action == "APPROVE" and provision_payload:
-        webhook_res = _dispatch_n8n_event("asset.provision.approved", provision_payload, auth.username)
+    if action == "APPROVE" and provision_payload:
+        webhook_res = _dispatch_n8n_event("asset.provision.approved", provision_payload, actor_username)
         if DIRECT_PLUGIN_DISPATCH:
             plugin_res = _direct_dispatch_plugin(
                 f"{PLUGIN_INFRA_URL}/webhooks/provision-approved",
-                {"actor_id": auth.username, "payload": provision_payload},
+                {"actor_id": actor_username, "payload": provision_payload},
             )
 
     return {
@@ -519,6 +699,28 @@ def decide_request(
         "webhook": webhook_res,
         "direct_plugin_dispatch": plugin_res,
     }
+
+
+@app.post("/api/v1/requests/{request_id}/decision")
+def decide_request(
+    request_id: str,
+    body: RequestDecisionBody,
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    if auth.role not in ("Lead", "IT_Admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Lead or IT_Admin can approve or reject asset requests",
+        )
+    return _process_request_decision(
+        request_id=request_id,
+        action=body.action,
+        comment=body.comment or "",
+        rls_role=auth.role,
+        rls_department_id=auth.department_id,
+        actor_id=auth.user_id,
+        actor_username=auth.username,
+    )
 
 
 # 4. HR Offboard Trigger
@@ -826,6 +1028,37 @@ def execute_finops_recommendation(
 # ---------------------------------------------------------------------------
 # Internal Service-to-Service Endpoints (X-Internal-Token only)
 # ---------------------------------------------------------------------------
+
+
+@app.post("/api/v1/internal/requests/{request_id}/decision")
+def internal_decide_request(
+    request_id: str,
+    body: InternalRequestDecisionBody,
+    _token: str = Depends(verify_internal_token),
+) -> dict[str, Any]:
+    """Internal decision endpoint for n8n/Telegram callbacks authenticated via X-Internal-Token."""
+    actor_username = body.approver_username or "n8n-chat-approver"
+    approver_id: Optional[str] = None
+    if body.approver_username:
+        with psycopg.connect(get_pg_dsn(), connect_timeout=5) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id::TEXT FROM users WHERE username = %s LIMIT 1",
+                    (body.approver_username,),
+                )
+                row = cur.fetchone()
+                if row:
+                    approver_id = row[0]
+
+    return _process_request_decision(
+        request_id=request_id,
+        action=body.action,
+        comment=body.comment or "",
+        rls_role="System",
+        rls_department_id="",
+        actor_id=approver_id,
+        actor_username=actor_username,
+    )
 
 
 @app.post("/api/v1/internal/users/{user_id}/orphan-assets")
