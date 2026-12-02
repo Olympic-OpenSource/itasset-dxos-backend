@@ -1,28 +1,41 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Open Data Provenance & Licensing Registry (`DATA_LICENSES.md`)
+# Hồ sơ Nguồn gốc & Giấy phép Dữ liệu Mở (`DATA_LICENSES.md`)
 
-Tài liệu này ghi nhận đầy đủ nguồn gốc công khai, giấy phép pháp lý (PoF-05), phần chỉnh sửa dữ liệu và cam kết bảo vệ dữ liệu cá nhân cho toàn bộ bộ dữ liệu mở và kho quy chế RAG trong `itasset-dxos-backend/data/`.
+Tài liệu khai báo minh bạch nguồn gốc, đường dẫn gốc, giấy phép, phần chỉnh sửa và quy tắc chuẩn hóa cho toàn bộ bộ dữ liệu mở trong `/data/processed/`, `/data/raw/` và kho quy chế RAG `/data/policies/` của dự án **ITAsset & FinOps DX-OS (OLP PMNM 2026)**.
 
-## 1. Danh mục nguồn dữ liệu mở & Giấy phép
+## 1. Danh mục nguồn dữ liệu mở
 
-| Tài sản dữ liệu / Tài liệu | Nguồn gốc công khai | URL tham chiếu | Giấy phép |
-| :--- | :--- | :--- | :--- |
-| `data/raw/azure_vmtable_raw_sample.csv` & `data/processed/server_traces_sample.csv` | **Microsoft Azure Public Dataset v1** (`vmtable.csv.gz`) | https://github.com/Azure/AzurePublicDataset | **CC-BY 4.0** |
-| `data/processed/cloud_pricing.csv` (Azure `eastus` SKUs) | **Microsoft Azure Retail Prices API** (`prices.azure.com`) | https://prices.azure.com/api/retail/prices | **Public API** (Microsoft Public Retail Pricing Data) |
-| `data/processed/cloud_pricing.csv` (10 AWS `ap-southeast-1` baseline rows) | **Vantage Cloud Pricing** (`ec2instances.info`) | https://instances.vantage.sh/instances.json | **MIT License** |
-| `data/processed/saas_catalog.csv` | Bảng giá niêm yết công khai của các hãng SaaS (tham chiếu mô phỏng) | Trang pricing chính thức của GitHub, Figma, Atlassian, GitLab, Slack, Notion, JetBrains, Datadog, Linear, Zoom | Dữ liệu giá niêm yết công khai |
-| `data/policies/nist_sp800_53_ac2.md` | **NIST SP 800-53 Rev. 5** (Control AC-2) & đối chiếu nguyên tắc ISO/IEC 27001 A.9.2.6 | https://csrc.nist.gov/publications/sp800-53 | **Public Domain** (U.S. Government Work / NIST) |
-| `data/policies/finops_idle_resources_policy.md` & `data/policies/saas_license_governance.md` | **FinOps Framework** (FinOps Foundation Framework) | https://www.finops.org/framework/ | **CC-BY 4.0** |
+| Tệp đầu ra | Nguồn gốc | Tổ chức phát hành | URL gốc | Giấy phép | Phạm vi sử dụng |
+|---|---|---|---|---|---|
+| `data/processed/server_traces_sample.csv` | **Azure Public Dataset v1** (`vmtable.csv.gz`) | Microsoft Research | https://github.com/Azure/AzurePublicDataset/releases/download/dataset-v1/trace_data_vmtable_vmtable.csv.gz | **CC-BY 4.0** | Lọc 100 VM chạy liên tục 18–30 ngày (gồm 20 VM nhàn rỗi `CPU < 5%`) tạo chuỗi telemetry `cpu_utilization_percent` và `memory_utilization_percent`. |
+| `data/processed/cloud_pricing.csv` *(AWS)* | **Vantage Cloud Pricing** (`ec2instances.info`) | Vantage (`vantage-sh`) | https://instances.vantage.sh/instances.json | **MIT** | Bảng giá 2.756 cấu hình AWS Linux On-Demand tại 3 vùng `ap-southeast-1`, `us-east-1`, `eu-west-1` (`vcpu <= 64`). |
+| `data/processed/cloud_pricing.csv` *(Azure)* | **Azure Retail Prices API** | Microsoft Azure | https://prices.azure.com/api/retail/prices | Công khai (Public Pricing API) | Thu thập trực tiếp các SKU Linux Pay-As-You-Go tại `eastus` / `southeastasia`, bao gồm các SKU khớp 100% cấu hình của 100 VM trong trace. |
+| `data/processed/saas_catalog.csv` | **Bảng giá niêm yết công khai của 10 nhà cung cấp SaaS** | GitLab, Figma, Atlassian, Salesforce, Notion, Microsoft, JetBrains, Datadog, Linear, Zoom | Xem từng URL tại cột `pricing_url` trong `saas_catalog.csv` | Dữ liệu giá niêm yết công khai | Tham chiếu đơn giá SaaS theo seat/tháng (`monthly_cost_per_user`) để phát hiện bản quyền lãng phí. |
+| `data/policies/nist_sp800_53_ac2.md` | **NIST SP 800-53 Rev. 5** (Control AC-2) & đối chiếu tên điều khoản `ISO/IEC 27001 A.9.2.6` | NIST | https://csrc.nist.gov/publications/sp800-53 | **Public Domain** (U.S. Government Work) | Tài liệu quy chế vòng đời tài khoản, kill-switch offboarding & thu hồi tài sản cho kho RAG. |
+| `data/policies/finops_idle_resources_policy.md` & `data/policies/saas_license_governance.md` | **FinOps Framework** (FinOps Foundation Framework) | FinOps Foundation | https://www.finops.org/framework/ | **CC-BY 4.0** | Quy chế phát hiện Zombie VM (`< 5% CPU / 14 ngày`), rightsize và thu hồi bản quyền SaaS không hoạt động (`30 ngày`). |
 
-## 2. Ghi công bắt buộc & Mô tả phần chỉnh sửa (Attribution & Modifications)
-* **Microsoft Azure Public Dataset v1 (CC-BY 4.0 — https://creativecommons.org/licenses/by/4.0/):**
-  > Eli Cortez, Anand Bonde, Alexandre Muzio, Mark Russinovich, Marcus Fontoura, and Ricardo Bianchini. *"Resource Central: Understanding and Predicting Workloads for Improved Resource Management in Large Cloud Platforms"*, Proceedings of the 26th Symposium on Operating Systems Principles (**SOSP '17**), 2017.
-  * *Phần đã chỉnh sửa so với bản gốc:* Trích mẫu 100 máy ảo từ `vmtable.csv.gz`, đổi định danh thành `az-vm-001`..`az-vm-100`, chuẩn hóa cột thời gian theo RFC3339, chuyển đổi sang cấu trúc `telemetry_metrics` và ánh xạ cấu hình `(vcpu, memory_gb)` sang SKU Azure thật (`Standard_D13_v2`, `Standard_D12_v2`, v.v.) để liên kết bảng giá.
-* **FinOps Framework (CC-BY 4.0 — https://creativecommons.org/licenses/by/4.0/):**
-  * Ghi công: *"FinOps Framework by FinOps Foundation, licensed under CC-BY 4.0."*
-  * *Phần đã chỉnh sửa:* Tóm lược các nguyên tắc tối ưu tài nguyên nhàn rỗi và quản trị SaaS thành văn bản quy chế vận hành nội bộ dùng cho kho tri thức RAG.
-* **Ranh giới bản quyền ISO/IEC 27001:** Các tệp trong `data/policies/*.md` là tài liệu quy chế nội bộ do nhóm dự án tự biên soạn (phát hành theo giấy phép **Apache-2.0**), dựa trên chuẩn mở **NIST SP 800-53 Rev. 5** và **FinOps Framework**, chỉ ánh xạ tên điều khoản `ISO/IEC 27001 A.9.2.6` và **không sao chép nguyên văn nội dung tài liệu tiêu chuẩn ISO có bản quyền**.
+## 2. Quy tắc ánh xạ cấu hình & giá (Chống mồ côi Bẫy 2)
+Mỗi máy ảo trong `server_traces_sample.csv` được gán `provider=azure`, `region=eastus` và `instance_type` khớp chính xác cặp `(vcpu, memory_gb)` từ dữ liệu gốc Azure Public Dataset v1:
 
-## 3. Cam kết 0 PII & An toàn Dữ liệu (Zero PII Pledge)
-* **Ẩn danh 100% (0 PII):** Toàn bộ mã máy ảo (`az-vm-001`..`az-vm-100`) được chuẩn hóa từ tập dữ liệu công khai đã băm một chiều của Microsoft Azure; **tuyệt đối không chứa họ tên thật, email cá nhân, số điện thoại, địa chỉ IP nội bộ, khóa bí mật hay dữ liệu doanh nghiệp đóng**. Dữ liệu nhân sự demo khi nạp DB được sinh hoàn toàn bằng thư viện `Faker` (MIT) với seed cố định.
-* **Không dữ liệu độc quyền:** Mọi quy chế kiểm soát và mức giá đều lấy từ chuẩn mở quốc tế (NIST Public Domain, FinOps CC-BY 4.0) và REST API công khai không yêu cầu xác thực.
+| `(vcpu, memory_gb)` gốc | `instance_type` (`cloud_pricing.csv`) | `hourly_price` (USD, `eastus`) | `monthly_price` (USD = `hourly * 730`) |
+|---|---|---|---|
+| `(1, 0.75)` | `Standard_A0` | `0.0200` | `14.60` |
+| `(1, 1.75)` | `Standard_A1` | `0.0600` | `43.80` |
+| `(2, 3.50)` | `Standard_A2` | `0.1200` | `87.60` |
+| `(4, 7.00)` | `Standard_A3` | `0.2400` | `175.20` |
+| `(8, 14.00)` | `Standard_A4` | `0.4800` | `350.40` |
+| `(4, 28.00)` | `Standard_D12_v2` | `0.3710` | `270.83` |
+| `(8, 56.00)` | `Standard_D13_v2` | `0.7410` | `540.93` |
+
+## 3. Trích dẫn học thuật, Ghi công CC-BY 4.0 & Ranh giới bản quyền
+- **Microsoft Azure Public Dataset v1 (CC-BY 4.0 — https://creativecommons.org/licenses/by/4.0/):**
+  > Eli Cortez, Anand Bonde, Alexandre Muzio, Mark Russinovich, Marcus Fontoura, and Ricardo Bianchini. *"Resource Central: Understanding and Predicting Workloads for Improved Resource Management in Large Cloud Platforms"*, Proceedings of the 26th Symposium on Operating Systems Principles (SOSP '17), October 2017.
+  - *Phần đã chỉnh sửa:* Lọc mẫu 100 máy ảo, chuẩn hóa định danh thành `az-vm-001`..`az-vm-100`, chuyển timestamp sang RFC3339 và gán `instance_type` khớp bảng giá Azure.
+- **FinOps Framework (CC-BY 4.0 — https://creativecommons.org/licenses/by/4.0/):**
+  - Ghi công: *"FinOps Framework by FinOps Foundation, licensed under CC-BY 4.0."*
+  - *Phần đã chỉnh sửa:* Tóm lược quy tắc tối ưu tài nguyên nhàn rỗi và quản trị SaaS thành quy chế vận hành nội bộ cho kho RAG (`data/policies/*.md`, phát hành theo **Apache-2.0**).
+- **Ranh giới bản quyền ISO/IEC 27001:** Tài liệu `data/policies/nist_sp800_53_ac2.md` chỉ ánh xạ mã điều khoản `ISO/IEC 27001 A.9.2.6` làm tham chiếu đối soát và **không sao chép nguyên văn nội dung tiêu chuẩn ISO có bản quyền**.
+
+## 4. Cam kết 0 PII (Zero Personally Identifiable Information)
+- Toàn bộ định danh máy ảo từ Azure Public Dataset đã được ẩn danh sẵn bằng hàm băm từ nguồn phát hành; dự án chuẩn hóa thành mã kỹ thuật `az-vm-001` .. `az-vm-100`.
+- Không chứa họ tên thật, email cá nhân, số điện thoại, địa chỉ IP nội bộ, khóa bí mật hay bất kỳ dữ liệu định danh cá nhân (PII) nào trong `/data/`.

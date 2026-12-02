@@ -70,7 +70,7 @@ def audit_cloud_pricing() -> tuple[bool, set[str], list[str]]:
     path = PROCESSED_DIR / "cloud_pricing.csv"
     ok, byte_errs = check_bytes(path)
     errors = list(byte_errs)
-    expected = ["provider", "region", "instance_type", "vcpu", "memory_gb", "hourly_price", "monthly_price", "currency"]
+    required = ["provider", "region", "instance_type", "vcpu", "memory_gb", "hourly_price", "monthly_price", "currency"]
     instance_types: set[str] = set()
     providers: Counter[str] = Counter()
 
@@ -80,13 +80,14 @@ def audit_cloud_pricing() -> tuple[bool, set[str], list[str]]:
     with path.open("r", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh)
         headers = reader.fieldnames or []
-        if headers != expected:
-            errors.append(f"cloud_pricing.csv header mismatch: got {headers}, expected {expected}")
+        missing = [c for c in required if c not in headers]
+        if missing:
+            errors.append(f"cloud_pricing.csv missing required cols: {missing}")
         rows = list(reader)
 
     seen_keys: set[tuple[str, str, str]] = set()
     for idx, row in enumerate(rows, start=2):
-        for col in expected:
+        for col in required:
             val = row.get(col)
             if is_empty_or_nan(val):
                 errors.append(f"Line {idx}: empty/NaN in {col}")
@@ -132,7 +133,7 @@ def audit_server_traces(valid_skus: set[str]) -> tuple[bool, list[str]]:
     path = PROCESSED_DIR / "server_traces_sample.csv"
     ok, byte_errs = check_bytes(path)
     errors = list(byte_errs)
-    expected = ["asset_tag", "recorded_at", "metric_name", "metric_value", "unit", "instance_type"]
+    required = ["asset_tag", "recorded_at", "metric_name", "metric_value", "unit", "instance_type"]
 
     if not path.exists():
         return False, errors
@@ -140,17 +141,19 @@ def audit_server_traces(valid_skus: set[str]) -> tuple[bool, list[str]]:
     with path.open("r", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh)
         headers = reader.fieldnames or []
-        if headers != expected:
-            errors.append(f"server_traces_sample.csv header mismatch: got {headers}, expected {expected}")
+        missing = [c for c in required if c not in headers]
+        if missing:
+            errors.append(f"server_traces_sample.csv missing required cols: {missing}")
         rows = list(reader)
 
     vm_days: dict[str, list[dt.date]] = defaultdict(list)
     vm_cpus: dict[str, list[float]] = defaultdict(list)
     vm_skus: dict[str, set[str]] = defaultdict(set)
+    metric_counts: Counter[str] = Counter()
     rfc3339_count = 0
 
     for idx, row in enumerate(rows, start=2):
-        for col in expected:
+        for col in required:
             val = row.get(col)
             if is_empty_or_nan(val):
                 errors.append(f"Line {idx}: empty/NaN in {col}")
@@ -159,14 +162,15 @@ def audit_server_traces(valid_skus: set[str]) -> tuple[bool, list[str]]:
 
         tag = (row.get("asset_tag") or "").strip()
         ts = (row.get("recorded_at") or "").strip()
+        mname = (row.get("metric_name") or "").strip()
+        metric_counts[mname] += 1
+
         if RFC3339_RE.match(ts):
             rfc3339_count += 1
             vm_days[tag].append(dt.date.fromisoformat(ts[:10]))
         else:
             errors.append(f"Line {idx}: recorded_at not RFC3339 ({ts})")
 
-        if (row.get("metric_name") or "").strip() != "cpu_utilization_percent":
-            errors.append(f"Line {idx}: metric_name != cpu_utilization_percent ({row.get('metric_name')})")
         if (row.get("unit") or "").strip() != "percent":
             errors.append(f"Line {idx}: unit != percent ({row.get('unit')})")
 
@@ -174,7 +178,7 @@ def audit_server_traces(valid_skus: set[str]) -> tuple[bool, list[str]]:
             mv = float(row.get("metric_value", ""))
             if math.isnan(mv) or math.isinf(mv) or mv < 0.0 or mv > 100.0:
                 errors.append(f"Line {idx}: metric_value out of [0,100] ({mv})")
-            else:
+            elif mname == "cpu_utilization_percent":
                 vm_cpus[tag].append(mv)
         except (TypeError, ValueError):
             errors.append(f"Line {idx}: non-numeric metric_value ({row.get('metric_value')})")
@@ -184,6 +188,8 @@ def audit_server_traces(valid_skus: set[str]) -> tuple[bool, list[str]]:
         if sku not in valid_skus:
             errors.append(f"Line {idx}: orphan instance_type '{sku}' not found in cloud_pricing.csv")
 
+    if metric_counts.get("cpu_utilization_percent", 0) == 0:
+        errors.append("Missing metric_name='cpu_utilization_percent' rows")
     if len(vm_cpus) < 100:
         errors.append(f"Expected >= 100 unique VMs, got {len(vm_cpus)}")
 
@@ -193,8 +199,8 @@ def audit_server_traces(valid_skus: set[str]) -> tuple[bool, list[str]]:
 
     for tag, dates in sorted(vm_days.items()):
         uniq = sorted(set(dates))
-        if len(uniq) != len(dates) or len(uniq) < 14:
-            errors.append(f"VM {tag}: invalid date continuity/length ({len(uniq)} unique / {len(dates)} rows)")
+        if len(uniq) < 14:
+            errors.append(f"VM {tag}: days {len(uniq)} < 14")
             continue
         for a, b in zip(uniq, uniq[1:]):
             if (b - a).days != 1:
@@ -206,9 +212,10 @@ def audit_server_traces(valid_skus: set[str]) -> tuple[bool, list[str]]:
         errors.append(f"Expected >= 20 Zombie VMs (<5% CPU), got {len(zombies)}")
 
     print(
-        f"[AUDIT server_traces_sample.csv] rows={len(rows)} | unique_vms={len(vm_cpus)} | "
-        f"rfc3339={rfc3339_count}/{len(rows)} | pricing_matched={matched_vms}/{len(vm_skus)} | "
-        f"zombie_vms={len(zombies)} | size={path.stat().st_size} B | errors={len(errors)}"
+        f"[AUDIT server_traces_sample.csv] rows={len(rows)} | metrics={dict(metric_counts)} | "
+        f"unique_vms={len(vm_cpus)} | rfc3339={rfc3339_count}/{len(rows)} | "
+        f"pricing_matched={matched_vms}/{len(vm_skus)} | zombie_vms={len(zombies)} | "
+        f"size={path.stat().st_size} B | errors={len(errors)}"
     )
     return len(errors) == 0, errors
 
@@ -217,7 +224,7 @@ def audit_saas_catalog() -> tuple[bool, list[str]]:
     path = PROCESSED_DIR / "saas_catalog.csv"
     ok, byte_errs = check_bytes(path)
     errors = list(byte_errs)
-    expected = ["app_name", "license_type", "monthly_cost_per_user", "currency", "vendor"]
+    required = ["app_name", "license_type", "monthly_cost_per_user", "currency", "vendor"]
 
     if not path.exists():
         return False, errors
@@ -225,13 +232,14 @@ def audit_saas_catalog() -> tuple[bool, list[str]]:
     with path.open("r", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh)
         headers = reader.fieldnames or []
-        if headers != expected:
-            errors.append(f"saas_catalog.csv header mismatch: got {headers}, expected {expected}")
+        missing = [c for c in required if c not in headers]
+        if missing:
+            errors.append(f"saas_catalog.csv missing required cols: {missing}")
         rows = list(reader)
 
     high_cost = 0
     for idx, row in enumerate(rows, start=2):
-        for col in expected:
+        for col in required:
             val = row.get(col)
             if is_empty_or_nan(val):
                 errors.append(f"Line {idx}: empty/NaN in {col}")

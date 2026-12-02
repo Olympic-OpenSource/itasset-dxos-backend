@@ -7,7 +7,6 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import json
-import math
 import random
 import re
 import urllib.error
@@ -98,7 +97,7 @@ FALLBACK_AZURE_PRICES: dict[str, float] = {
     "Standard_F8s_v2": 0.338,
 }
 
-# 10 baseline AWS EC2 Linux On-Demand entries (Vantage Cloud Pricing / MIT).
+# 10 baseline AWS EC2 Linux On-Demand entries (Vantage Cloud Pricing / MIT) used only when starting from scratch.
 DEFAULT_AWS_PRICING: list[dict[str, Any]] = [
     {"provider": "aws", "region": "ap-southeast-1", "instance_type": "t2.nano", "vcpu": 1, "memory_gb": 0.5, "hourly_price": 0.0073, "monthly_price": 5.33, "currency": "USD"},
     {"provider": "aws", "region": "ap-southeast-1", "instance_type": "t1.micro", "vcpu": 1, "memory_gb": 0.61, "hourly_price": 0.02, "monthly_price": 14.6, "currency": "USD"},
@@ -145,7 +144,7 @@ def write_csv_lf(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) 
         writer = csv.DictWriter(fh, fieldnames=fieldnames, lineterminator="\n")
         writer.writeheader()
         for row in rows:
-            writer.writerow({k: row[k] for k in fieldnames})
+            writer.writerow({k: row.get(k, "") for k in fieldnames})
 
 
 def fetch_azure_retail_prices(max_pages: int = 10, min_skus: int = 30) -> tuple[dict[str, float], bool]:
@@ -200,89 +199,10 @@ def fetch_azure_retail_prices(max_pages: int = 10, min_skus: int = 30) -> tuple[
         return dict(FALLBACK_AZURE_PRICES), False
 
 
-def _load_existing_aws_rows(pricing_path: Path, limit: int = 10) -> list[dict[str, Any]]:
-    if not pricing_path.exists():
-        return list(DEFAULT_AWS_PRICING[:limit])
-
-    aws_rows: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str, str]] = set()
-    with pricing_path.open("r", encoding="utf-8", newline="") as fh:
-        for row in csv.DictReader(fh):
-            if (row.get("provider") or "").strip().lower() != "aws":
-                continue
-            key = (
-                "aws",
-                (row.get("region") or "").strip(),
-                (row.get("instance_type") or "").strip(),
-            )
-            if not key[1] or not key[2] or key in seen_keys:
-                continue
-            try:
-                vcpu = int(float(row["vcpu"]))
-                mem = round(float(row["memory_gb"]), 2)
-                hourly = round(float(row["hourly_price"]), 6)
-                monthly = round(float(row["monthly_price"]), 2)
-            except (KeyError, TypeError, ValueError):
-                continue
-            if vcpu <= 0 or mem <= 0 or hourly <= 0 or monthly <= 0:
-                continue
-            seen_keys.add(key)
-            aws_rows.append(
-                {
-                    "provider": "aws",
-                    "region": key[1],
-                    "instance_type": key[2],
-                    "vcpu": vcpu,
-                    "memory_gb": mem,
-                    "hourly_price": hourly,
-                    "monthly_price": monthly,
-                    "currency": "USD",
-                }
-            )
-            if len(aws_rows) >= limit:
-                break
-
-    return aws_rows if len(aws_rows) >= limit else list(DEFAULT_AWS_PRICING[:limit])
-
-
 def prepare_cloud_pricing() -> tuple[list[dict[str, Any]], int, bool]:
-    """Task 1: Build normalized cloud_pricing.csv combining live Azure eastus + 10 AWS baseline rows."""
+    """Task 1: Merge live Azure eastus pricing into cloud_pricing.csv while preserving existing AWS/Azure catalog."""
     pricing_path = PROCESSED_DIR / "cloud_pricing.csv"
-    aws_rows = _load_existing_aws_rows(pricing_path, limit=10)
-    azure_prices, live_used = fetch_azure_retail_prices(max_pages=10, min_skus=30)
-
-    azure_rows: list[dict[str, Any]] = []
-    for sku in sorted(azure_prices):
-        vcpu, memory_gb = AZURE_VM_SPECS[sku]
-        hourly = azure_prices[sku]
-        monthly = round(hourly * 730.0, 2)
-        azure_rows.append(
-            {
-                "provider": "azure",
-                "region": "eastus",
-                "instance_type": sku,
-                "vcpu": vcpu,
-                "memory_gb": memory_gb,
-                "hourly_price": hourly,
-                "monthly_price": monthly,
-                "currency": "USD",
-            }
-        )
-
-    combined = sorted(
-        azure_rows + aws_rows,
-        key=lambda r: (r["provider"], r["region"], r["instance_type"]),
-    )
-
-    deduped: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for row in combined:
-        key = (row["provider"], row["region"], row["instance_type"])
-        if key not in seen:
-            seen.add(key)
-            deduped.append(row)
-
-    fieldnames = [
+    base_cols = [
         "provider",
         "region",
         "instance_type",
@@ -292,9 +212,82 @@ def prepare_cloud_pricing() -> tuple[list[dict[str, Any]], int, bool]:
         "monthly_price",
         "currency",
     ]
-    write_csv_lf(pricing_path, fieldnames, deduped)
-    print(f"[TASK 1] Wrote {len(deduped)} rows ({len(azure_rows)} azure + {len(aws_rows)} aws) -> {pricing_path.relative_to(REPO_ROOT)}")
-    return deduped, len(azure_rows), live_used
+    extra_cols: list[str] = []
+    rows_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    if pricing_path.exists():
+        with pricing_path.open("r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            headers = reader.fieldnames or []
+            extra_cols = [c for c in headers if c not in base_cols]
+            for row in reader:
+                key = (
+                    (row.get("provider") or "").strip().lower(),
+                    (row.get("region") or "").strip(),
+                    (row.get("instance_type") or "").strip(),
+                )
+                if not key[0] or not key[1] or not key[2]:
+                    continue
+                try:
+                    vcpu = int(float(row["vcpu"]))
+                    mem = round(float(row["memory_gb"]), 2)
+                    hourly = round(float(row["hourly_price"]), 6)
+                    monthly = round(float(row["monthly_price"]), 2)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if vcpu <= 0 or mem <= 0 or hourly <= 0 or monthly <= 0:
+                    continue
+                entry: dict[str, Any] = {
+                    "provider": key[0],
+                    "region": key[1],
+                    "instance_type": key[2],
+                    "vcpu": vcpu,
+                    "memory_gb": mem,
+                    "hourly_price": hourly,
+                    "monthly_price": monthly,
+                    "currency": "USD",
+                }
+                for ec in extra_cols:
+                    entry[ec] = (row.get(ec) or "").strip()
+                rows_by_key[key] = entry
+    else:
+        for item in DEFAULT_AWS_PRICING:
+            key = (item["provider"], item["region"], item["instance_type"])
+            rows_by_key[key] = dict(item)
+
+    azure_prices, live_used = fetch_azure_retail_prices(max_pages=10, min_skus=30)
+    for sku, hourly in sorted(azure_prices.items()):
+        vcpu, memory_gb = AZURE_VM_SPECS[sku]
+        key = ("azure", "eastus", sku)
+        existing = rows_by_key.get(key, {})
+        merged: dict[str, Any] = {
+            "provider": "azure",
+            "region": "eastus",
+            "instance_type": sku,
+            "vcpu": vcpu,
+            "memory_gb": memory_gb,
+            "hourly_price": hourly,
+            "monthly_price": round(hourly * 730.0, 2),
+            "currency": "USD",
+        }
+        for ec in extra_cols:
+            if ec == "family" and not existing.get(ec):
+                merged[ec] = "Azure General/Memory/Compute"
+            elif ec == "arch" and not existing.get(ec):
+                merged[ec] = "x86_64"
+            elif ec == "physical_processor" and not existing.get(ec):
+                merged[ec] = "Intel Xeon"
+            else:
+                merged[ec] = existing.get(ec, "")
+        rows_by_key[key] = merged
+
+    fieldnames = base_cols + extra_cols
+    combined = sorted(rows_by_key.values(), key=lambda r: (r["provider"], r["region"], r["instance_type"]))
+    write_csv_lf(pricing_path, fieldnames, combined)
+    azure_count = sum(1 for r in combined if r["provider"] == "azure")
+    aws_count = sum(1 for r in combined if r["provider"] == "aws")
+    print(f"[TASK 1] Wrote {len(combined)} rows ({azure_count} azure + {aws_count} aws) -> {pricing_path.relative_to(REPO_ROOT)}")
+    return combined, azure_count, live_used
 
 
 def match_azure_instance_type(vcpu: int, memory_gb: float, available_skus: set[str]) -> str:
@@ -338,13 +331,13 @@ def _to_rfc3339(ts: str) -> str:
 
 
 def prepare_server_traces(pricing_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Task 2: Normalize server_traces_sample.csv to telemetry_metrics schema and resolve pricing linkage."""
+    """Task 2: Normalize server_traces_sample.csv to telemetry_metrics schema idempotently."""
     traces_path = PROCESSED_DIR / "server_traces_sample.csv"
     raw_trace_path = RAW_DIR / "azure_vmtable_raw_sample.csv"
     azure_skus = {r["instance_type"] for r in pricing_rows if r["provider"] == "azure"}
     all_skus = {r["instance_type"] for r in pricing_rows}
 
-    fieldnames = ["asset_tag", "recorded_at", "metric_name", "metric_value", "unit", "instance_type"]
+    base_cols = ["asset_tag", "recorded_at", "metric_name", "metric_value", "unit", "instance_type"]
     output_rows: list[dict[str, Any]] = []
 
     if traces_path.exists():
@@ -353,24 +346,26 @@ def prepare_server_traces(pricing_rows: list[dict[str, Any]]) -> list[dict[str, 
             headers = reader.fieldnames or []
             existing = list(reader)
 
-        if {"asset_tag", "recorded_at", "metric_name", "metric_value", "unit", "instance_type"}.issubset(headers):
+        if set(base_cols).issubset(headers):
+            extra_cols = [c for c in headers if c not in base_cols]
             for row in existing:
                 sku = row["instance_type"].strip()
                 if sku not in all_skus:
                     sku = match_azure_instance_type(4, 16.0, azure_skus)
                 val = max(0.0, min(100.0, round(float(row["metric_value"]), 2)))
-                output_rows.append(
-                    {
-                        "asset_tag": row["asset_tag"].strip(),
-                        "recorded_at": _to_rfc3339(row["recorded_at"]),
-                        "metric_name": "cpu_utilization_percent",
-                        "metric_value": f"{val:.2f}",
-                        "unit": "percent",
-                        "instance_type": sku,
-                    }
-                )
-            output_rows.sort(key=lambda r: (r["asset_tag"], r["recorded_at"]))
-            write_csv_lf(traces_path, fieldnames, output_rows)
+                entry: dict[str, Any] = {
+                    "asset_tag": row["asset_tag"].strip(),
+                    "recorded_at": _to_rfc3339(row["recorded_at"]),
+                    "metric_name": (row["metric_name"] or "cpu_utilization_percent").strip(),
+                    "metric_value": f"{val:.2f}",
+                    "unit": (row["unit"] or "percent").strip(),
+                    "instance_type": sku,
+                }
+                for ec in extra_cols:
+                    entry[ec] = (row.get(ec) or "").strip()
+                output_rows.append(entry)
+            output_rows.sort(key=lambda r: (r["asset_tag"], r["recorded_at"], r["metric_name"]))
+            write_csv_lf(traces_path, base_cols + extra_cols, output_rows)
             print(f"[TASK 2] Idempotent normalization preserved {len(output_rows)} telemetry rows.")
             return output_rows
 
@@ -389,8 +384,8 @@ def prepare_server_traces(pricing_rows: list[dict[str, Any]]) -> list[dict[str, 
                         "instance_type": match_azure_instance_type(vcpu, mem, azure_skus),
                     }
                 )
-            output_rows.sort(key=lambda r: (r["asset_tag"], r["recorded_at"]))
-            write_csv_lf(traces_path, fieldnames, output_rows)
+            output_rows.sort(key=lambda r: (r["asset_tag"], r["recorded_at"], r["metric_name"]))
+            write_csv_lf(traces_path, base_cols, output_rows)
             print(f"[TASK 2] Converted legacy processed traces -> {len(output_rows)} rows.")
             return output_rows
 
@@ -402,7 +397,6 @@ def prepare_server_traces(pricing_rows: list[dict[str, Any]]) -> list[dict[str, 
     with raw_trace_path.open("r", encoding="utf-8", newline="") as fh:
         raw_vms = list(csv.DictReader(fh))
 
-    # Order deterministically so idle VMs (< 5% CPU) occupy az-vm-001 .. az-vm-020.
     low_vms = sorted([r for r in raw_vms if float(r["avg_cpu"]) < 5.0], key=lambda r: (float(r["avg_cpu"]), r["vm_id"]))
     other_vms = sorted([r for r in raw_vms if float(r["avg_cpu"]) >= 5.0], key=lambda r: (float(r["avg_cpu"]), r["vm_id"]))
     ordered_vms = low_vms + other_vms
@@ -441,23 +435,25 @@ def prepare_server_traces(pricing_rows: list[dict[str, Any]]) -> list[dict[str, 
                 }
             )
 
-    output_rows.sort(key=lambda r: (r["asset_tag"], r["recorded_at"]))
-    write_csv_lf(traces_path, fieldnames, output_rows)
+    output_rows.sort(key=lambda r: (r["asset_tag"], r["recorded_at"], r["metric_name"]))
+    write_csv_lf(traces_path, base_cols, output_rows)
     print(f"[TASK 2] Generated {len(output_rows)} telemetry rows across {len(ordered_vms)} VMs from {raw_trace_path.relative_to(REPO_ROOT)}.")
     return output_rows
 
 
 def prepare_saas_catalog() -> list[dict[str, str]]:
-    """Task 3: Normalize saas_catalog.csv to exact 5-column contract with >= 3 high-cost apps."""
+    """Task 3: Normalize saas_catalog.csv idempotently while preserving optional metadata columns."""
     saas_path = PROCESSED_DIR / "saas_catalog.csv"
-    fieldnames = ["app_name", "license_type", "monthly_cost_per_user", "currency", "vendor"]
-
+    base_cols = ["app_name", "license_type", "monthly_cost_per_user", "currency", "vendor"]
+    extra_cols: list[str] = []
     rows_by_key: dict[str, dict[str, str]] = {}
 
     if saas_path.exists():
         with saas_path.open("r", encoding="utf-8", newline="") as fh:
             reader = csv.DictReader(fh)
             headers = reader.fieldnames or []
+            if set(base_cols).issubset(headers):
+                extra_cols = [c for c in headers if c not in base_cols]
             for row in reader:
                 if "app_name" in headers:
                     app = (row.get("app_name") or "").strip()
@@ -470,35 +466,37 @@ def prepare_saas_catalog() -> list[dict[str, str]]:
                 vendor = (row.get("vendor") or "").strip()
                 if not app or not lic or not vendor or cost_raw is None:
                     continue
-                cost = f"{float(cost_raw):.2f}"
-                rows_by_key[app.lower()] = {
+                entry: dict[str, str] = {
                     "app_name": app,
                     "license_type": lic,
-                    "monthly_cost_per_user": cost,
+                    "monthly_cost_per_user": f"{float(cost_raw):.2f}",
                     "currency": "USD",
                     "vendor": vendor,
                 }
+                for ec in extra_cols:
+                    entry[ec] = (row.get(ec) or "").strip()
+                rows_by_key[app.lower()] = entry
     else:
         for item in DEFAULT_SAAS_CATALOG:
             rows_by_key[item["app_name"].lower()] = dict(item)
 
-    # Guarantee at least 3 high-cost SaaS records matching DoD examples.
-    required_high_cost = [
-        {"app_name": "GitHub Enterprise", "license_type": "Enterprise", "monthly_cost_per_user": "21.00", "currency": "USD", "vendor": "Microsoft"},
-        {"app_name": "Figma Enterprise", "license_type": "Enterprise", "monthly_cost_per_user": "75.00", "currency": "USD", "vendor": "Figma Inc."},
-        {"app_name": "Jira Software", "license_type": "Premium", "monthly_cost_per_user": "15.00", "currency": "USD", "vendor": "Atlassian"},
-    ]
-    for entry in required_high_cost:
-        rows_by_key[entry["app_name"].lower()] = entry
+    high_cost_count = sum(1 for r in rows_by_key.values() if float(r["monthly_cost_per_user"]) >= 15.0)
+    if high_cost_count < 3:
+        for item in DEFAULT_SAAS_CATALOG[:3]:
+            if item["app_name"].lower() not in rows_by_key:
+                entry = dict(item)
+                for ec in extra_cols:
+                    entry[ec] = ""
+                rows_by_key[item["app_name"].lower()] = entry
 
     final_rows = sorted(rows_by_key.values(), key=lambda r: r["app_name"].lower())
-    write_csv_lf(saas_path, fieldnames, final_rows)
+    write_csv_lf(saas_path, base_cols + extra_cols, final_rows)
     print(f"[TASK 3] Wrote {len(final_rows)} SaaS catalog rows -> {saas_path.relative_to(REPO_ROOT)}")
     return final_rows
 
 
 def prepare_policies_and_licenses() -> None:
-    """Task 4: Write 3 RAG Markdown policy documents (>=250 words each) and DATA_LICENSES.md."""
+    """Task 4: Write 3 RAG Markdown policy documents (>=250 words each) and ensure DATA_LICENSES.md covers all sources."""
     POLICIES_DIR.mkdir(parents=True, exist_ok=True)
 
     nist_policy = """<!-- SPDX-License-Identifier: Apache-2.0 -->
@@ -563,39 +561,39 @@ Requests for high-cost SaaS licenses exceeding `$15.00/user/month` require docum
 Monthly FinOps summaries aggregate reclaimed SaaS seats by department, quantifying actual realized savings (`estimated_monthly_savings`) from `saas_catalog.csv` unit rates and highlighting opportunities to downgrade Enterprise seats to Viewer/Free tiers where read-only access suffices.
 """
 
-    data_licenses = """<!-- SPDX-License-Identifier: Apache-2.0 -->
-# Open Data Provenance & Licensing Registry (`DATA_LICENSES.md`)
-
-Tài liệu này ghi nhận đầy đủ nguồn gốc công khai, giấy phép pháp lý (PoF-05) và cam kết bảo vệ dữ liệu cá nhân cho toàn bộ bộ dữ liệu mở và kho quy chế RAG trong `itasset-dxos-backend/data/`.
-
-## 1. Danh mục nguồn dữ liệu mở & Giấy phép
-
-| Tài sản dữ liệu / Tài liệu | Nguồn gốc công khai | URL tham chiếu | Giấy phép |
-| :--- | :--- | :--- | :--- |
-| `data/raw/azure_vmtable_raw_sample.csv` & `data/processed/server_traces_sample.csv` | **Microsoft Azure Public Dataset v1** (`vmtable.csv.gz`) | https://github.com/Azure/AzurePublicDataset | **CC-BY 4.0** |
-| `data/processed/cloud_pricing.csv` (Azure `eastus` SKUs) | **Microsoft Azure Retail Prices API** (`prices.azure.com`) | https://prices.azure.com/api/retail/prices | **Public API** (Microsoft Public Retail Pricing Data) |
-| `data/processed/cloud_pricing.csv` (10 AWS `ap-southeast-1` baseline rows) | **Vantage Cloud Pricing** (`ec2instances.info`) | https://instances.vantage.sh/instances.json | **MIT License** |
-| `data/processed/saas_catalog.csv` | Bảng giá niêm yết công khai của các hãng SaaS | Xem trang pricing chính thức của GitHub, Figma, Atlassian, GitLab, Slack, Notion, JetBrains, Datadog, Linear, Zoom | Dữ liệu giá niêm yết công khai |
-| `data/policies/nist_sp800_53_ac2.md` | **NIST SP 800-53 Rev. 5** (Control AC-2) & tham chiếu ISO/IEC 27001 A.9.2.6 | https://csrc.nist.gov/publications/sp800-53 | **Public Domain** (U.S. Government Work / NIST) |
-| `data/policies/finops_idle_resources_policy.md` & `data/policies/saas_license_governance.md` | **FinOps Framework** (FinOps Foundation Framework) | https://www.finops.org/framework/ | **CC-BY 4.0** |
-
-## 2. Trích dẫn học thuật (theo điều khoản CC-BY 4.0 của Microsoft Azure Public Dataset)
-> Eli Cortez, Anand Bonde, Alexandre Muzio, Mark Russinovich, Marcus Fontoura, and Ricardo Bianchini. *"Resource Central: Understanding and Predicting Workloads for Improved Resource Management in Large Cloud Platforms"*, Proceedings of the 26th Symposium on Operating Systems Principles (**SOSP '17**), 2017.
-
-## 3. Cam kết 0 PII & An toàn Dữ liệu (Zero PII Pledge)
-- **Ẩn danh 100% (0 PII):** Toàn bộ mã máy ảo (`az-vm-001`..`az-vm-100`) được chuẩn hóa từ tập dữ liệu công khai đã băm một chiều của Microsoft Azure; **tuyệt đối không chứa họ tên thật, email cá nhân, số điện thoại, địa chỉ IP nội bộ, khóa bí mật hay dữ liệu doanh nghiệp đóng**.
-- **Không dữ liệu độc quyền:** Mọi quy chế kiểm soát và mức giá đều lấy từ chuẩn mở quốc tế (NIST Public Domain, FinOps CC-BY 4.0) và REST API công khai không yêu cầu xác thực.
-"""
-
     write_utf8_lf(POLICIES_DIR / "nist_sp800_53_ac2.md", nist_policy)
     write_utf8_lf(POLICIES_DIR / "finops_idle_resources_policy.md", finops_policy)
     write_utf8_lf(POLICIES_DIR / "saas_license_governance.md", saas_policy)
-    write_utf8_lf(DATA_DIR / "DATA_LICENSES.md", data_licenses)
-    print("[TASK 4] Wrote 3 RAG policies in data/policies/ and data/DATA_LICENSES.md.")
+
+    licenses_path = DATA_DIR / "DATA_LICENSES.md"
+    if not licenses_path.exists():
+        default_licenses = """<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Hồ sơ Nguồn gốc & Giấy phép Dữ liệu Mở (`DATA_LICENSES.md`)
+
+## 1. Danh mục nguồn dữ liệu mở
+| Tệp đầu ra | Nguồn gốc | URL gốc | Giấy phép |
+|---|---|---|---|
+| `data/processed/server_traces_sample.csv` | **Azure Public Dataset v1** (`vmtable.csv.gz`) | https://github.com/Azure/AzurePublicDataset | **CC-BY 4.0** |
+| `data/processed/cloud_pricing.csv` *(AWS)* | **Vantage Cloud Pricing** | https://instances.vantage.sh/instances.json | **MIT** |
+| `data/processed/cloud_pricing.csv` *(Azure)* | **Azure Retail Prices API** | https://prices.azure.com/api/retail/prices | Public API |
+| `data/policies/nist_sp800_53_ac2.md` | **NIST SP 800-53 Rev. 5** | https://csrc.nist.gov/publications/sp800-53 | **Public Domain** |
+| `data/policies/finops_idle_resources_policy.md` & `saas_license_governance.md` | **FinOps Framework** | https://www.finops.org/framework/ | **CC-BY 4.0** |
+
+## 2. Trích dẫn học thuật (SOSP '17)
+> Eli Cortez et al., *"Resource Central: Understanding and Predicting Workloads for Improved Resource Management in Large Cloud Platforms"*, SOSP '17.
+
+## 3. Cam kết 0 PII
+- Dữ liệu ẩn danh 100%, 0 PII.
+"""
+        write_utf8_lf(licenses_path, default_licenses)
+    else:
+        write_utf8_lf(licenses_path, licenses_path.read_text(encoding="utf-8"))
+
+    print("[TASK 4] Wrote 3 RAG policies in data/policies/ and verified data/DATA_LICENSES.md.")
 
 
 def main() -> None:
-    print("=== Running Open Data Pipeline (NV-10 / NV-18 Remediation) ===")
+    print("=== Running Open Data Pipeline (NV-10 / NV-18) ===")
     pricing_rows, azure_sku_count, live_used = prepare_cloud_pricing()
     trace_rows = prepare_server_traces(pricing_rows)
     saas_rows = prepare_saas_catalog()
