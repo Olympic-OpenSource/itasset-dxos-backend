@@ -254,3 +254,50 @@ def test_finops_offline_graceful_fallback_returns_200() -> None:
 
 def test_estimate_monthly_cost_deterministic() -> None:
     assert estimate_monthly_cost(2.0, 2048) == 50.0
+
+
+def test_get_auth_context_blocks_offboarded_inactive_user_and_allows_active_user() -> None:
+    token = _make_jwt(
+        {
+            "sub": "kc-sub-ac2",
+            "preferred_username": "staff_offboard_01",
+            "realm_access": {"roles": ["Staff"]},
+            "exp": 4102444800,
+        }
+    )
+
+    mock_auth_cur = MagicMock()
+    mock_auth_conn = MagicMock()
+    mock_auth_conn.__enter__.return_value = mock_auth_conn
+    mock_auth_conn.cursor.return_value.__enter__.return_value = mock_auth_cur
+
+    # 1. Inactive user (is_active=False) -> must be rejected with HTTP 403 even with valid JWT
+    mock_auth_cur.fetchone.return_value = (
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222",
+        False,
+    )
+    app.dependency_overrides.clear()
+    with patch("app.auth.psycopg.connect", return_value=mock_auth_conn):
+        resp_blocked = client.get("/api/v1/assets", headers={"Authorization": f"Bearer {token}"})
+        assert resp_blocked.status_code == 403
+        assert resp_blocked.json()["detail"] == "User account is deactivated or offboarded"
+
+    # 2. Active user (is_active=True) -> allowed through get_auth_context
+    mock_auth_cur.fetchone.return_value = (
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222",
+        True,
+    )
+    mock_main_cur = MagicMock()
+    mock_main_cur.fetchall.return_value = []
+    mock_main_conn = MagicMock()
+    mock_main_conn.__enter__.return_value = mock_main_conn
+    mock_main_conn.cursor.return_value.__enter__.return_value = mock_main_cur
+
+    with (
+        patch("app.auth.psycopg.connect", return_value=mock_auth_conn),
+        patch("app.main.psycopg.connect", return_value=mock_main_conn),
+    ):
+        resp_ok = client.get("/api/v1/assets", headers={"Authorization": f"Bearer {token}"})
+        assert resp_ok.status_code == 200

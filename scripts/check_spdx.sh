@@ -20,7 +20,7 @@ done < <(
     \( -path './.git' -o -path './node_modules' -o -path './.venv' -o -path './pgdata' -o -path './minio_data' -o -path './n8n_data' \) -prune \
     -o -type f \
     ! -name 'LICENSE' ! -name '.gitkeep' ! -name '*.json' ! -name '*.md' \
-    \( -name '*.py' -o -name '*.sh' -o -name '*.ps1' -o -name '*.sql' -o -name '*.yml' -o -name '*.yaml' -o -name 'Dockerfile*' -o -name '*.ts' -o -name '*.tsx' -o -name '*.js' \) \
+    \( -name '*.py' -o -name '*.sh' -o -name '*.ps1' -o -name '*.sql' -o -name '*.yml' -o -name '*.yaml' -o -name 'Dockerfile*' -o -name 'requirements*.txt' -o -name '*.ts' -o -name '*.tsx' -o -name '*.js' \) \
     -print0
 )
 

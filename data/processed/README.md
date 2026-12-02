@@ -17,7 +17,7 @@ Thư mục chứa 3 tệp CSV sạch, chuẩn UTF-8 (Unix LF, không BOM), khôn
 
 ## 2. `cloud_pricing.csv`
 - **Nguồn:** Vantage Cloud Pricing (`instances.vantage.sh/instances.json`, **MIT**) + Azure Retail Prices API công khai (`prices.azure.com/api/retail/prices`).
-- **Quy mô:** **2.766 dòng** (**2.756** dòng `provider=aws` tại `ap-southeast-1`, `us-east-1`, `eu-west-1` + **10** dòng `provider=azure` tại `eastus`, `southeastasia`).
+- **Quy mô:** **2.797 dòng** (**2.756** dòng `provider=aws` tại `ap-southeast-1`, `us-east-1`, `eu-west-1` + **41** dòng `provider=azure` tại `eastus`, `southeastasia`).
 - **Cột dữ liệu:** `provider`, `region`, `instance_type`, `vcpu`, `memory_gb`, `hourly_price`, `monthly_price` (`hourly_price * 730`), `currency`, `family`, `arch`, `physical_processor`.
 
 ## 3. `saas_catalog.csv`

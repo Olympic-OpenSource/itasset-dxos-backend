@@ -896,13 +896,14 @@ def _probe_finops_plugin() -> bool:
         return False
 
 
-def _get_finops_payload() -> dict[str, Any]:
+def _get_finops_payload(auth: AuthContext) -> dict[str, Any]:
     online = _probe_finops_plugin()
     if not online:
         return {"online": False, "total_savings_usd": 0, "items": []}
 
     with psycopg.connect(get_pg_dsn(), row_factory=dict_row) as conn:
         with conn.cursor() as cur:
+            apply_rls_context(cur, auth)
             cur.execute(
                 """
                 SELECT id::TEXT, asset_id::TEXT, recommendation_type,
@@ -918,13 +919,13 @@ def _get_finops_payload() -> dict[str, Any]:
 
 
 @app.get("/api/v1/finops/status")
-def get_finops_status(_auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
-    return _get_finops_payload()
+def get_finops_status(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    return _get_finops_payload(auth)
 
 
 @app.get("/api/v1/finops/recommendations")
-def get_finops_recommendations(_auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
-    return _get_finops_payload()
+def get_finops_recommendations(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    return _get_finops_payload(auth)
 
 
 # 7. FinOps Execute Recommendation
