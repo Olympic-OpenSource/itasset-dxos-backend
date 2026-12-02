@@ -130,7 +130,7 @@ def get_auth_context(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id::TEXT, department_id::TEXT
+                SELECT id::TEXT, department_id::TEXT, is_active
                   FROM users
                  WHERE keycloak_sub = %s OR username = %s
                  ORDER BY CASE WHEN keycloak_sub = %s THEN 0 ELSE 1 END
@@ -140,7 +140,12 @@ def get_auth_context(
             )
             row = cur.fetchone()
             if row:
-                db_user_id, db_department_id = row[0], row[1]
+                db_user_id, db_department_id, is_active = row[0], row[1], row[2]
+                if is_active is False:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="User account is deactivated or offboarded",
+                    )
 
     return AuthContext(
         user_id=db_user_id,
