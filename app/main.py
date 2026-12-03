@@ -11,6 +11,7 @@ from typing import Any, Literal, Optional
 import httpx
 import psycopg
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
@@ -906,11 +907,13 @@ def _get_finops_payload(auth: AuthContext) -> dict[str, Any]:
             apply_rls_context(cur, auth)
             cur.execute(
                 """
-                SELECT id::TEXT, asset_id::TEXT, recommendation_type,
-                       current_monthly_cost::FLOAT, estimated_monthly_savings::FLOAT,
-                       confidence_score::FLOAT, rationale, ai_model, status, created_at, resolved_at
-                  FROM finops_recommendations
-                 ORDER BY created_at DESC
+                SELECT fr.id::TEXT, fr.asset_id::TEXT, a.asset_tag, a.name AS asset_name, a.asset_type,
+                       fr.recommendation_type, fr.current_monthly_cost::FLOAT,
+                       fr.estimated_monthly_savings::FLOAT, fr.confidence_score::FLOAT,
+                       fr.rationale, fr.ai_model, fr.status, fr.created_at, fr.resolved_at
+                  FROM finops_recommendations fr
+                  LEFT JOIN assets a ON a.id = fr.asset_id
+                 ORDER BY fr.created_at DESC
                 """
             )
             items = cur.fetchall()
@@ -926,6 +929,28 @@ def get_finops_status(auth: AuthContext = Depends(get_auth_context)) -> dict[str
 @app.get("/api/v1/finops/recommendations")
 def get_finops_recommendations(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     return _get_finops_payload(auth)
+
+
+@app.post("/api/v1/finops/scan")
+def scan_finops(auth: AuthContext = Depends(get_auth_context)) -> Any:
+    if auth.role not in ("FinOps", "IT_Admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only FinOps or IT_Admin can trigger FinOps AI scan",
+        )
+    try:
+        resp = httpx.post(f"{PLUGIN_FINOPS_URL}/analyze", timeout=180.0)
+        if not resp.is_success:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"online": False, "detail": "FinOps AI plugin is offline"},
+            )
+        return {"online": True, **resp.json()}
+    except Exception:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"online": False, "detail": "FinOps AI plugin is offline"},
+        )
 
 
 # 7. FinOps Execute Recommendation

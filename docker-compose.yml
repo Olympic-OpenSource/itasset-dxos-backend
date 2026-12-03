@@ -7,6 +7,7 @@ networks:
 
 volumes:
   qdrant_data:
+  ollama_data:
 
 services:
   itasset-backend:
@@ -138,5 +139,65 @@ services:
       resources:
         limits:
           memory: 512M
+    networks:
+      - dxos-net
+
+  ollama:
+    image: ollama/ollama:0.5.13
+    container_name: itasset-ollama
+    profiles: ["plugin-finops"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 2560M
+    networks:
+      - dxos-net
+
+  plugin-finops-ai:
+    build:
+      context: ./plugins/finops-ai
+      dockerfile: Dockerfile
+    container_name: itasset-plugin-finops-ai
+    profiles: ["plugin-finops"]
+    restart: unless-stopped
+    ports:
+      - "8003:8003"
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-itasset_dxos}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-app_user}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-changeme_postgres_app_password}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_COLLECTION_NAME: ${QDRANT_COLLECTION_NAME:-itasset_policies}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
     networks:
       - dxos-net

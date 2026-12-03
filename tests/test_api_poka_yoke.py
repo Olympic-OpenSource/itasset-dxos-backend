@@ -4,6 +4,7 @@ import base64
 import json
 from unittest.mock import MagicMock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 from app.auth import AuthContext, decode_bearer_claims, get_auth_context
@@ -301,3 +302,48 @@ def test_get_auth_context_blocks_offboarded_inactive_user_and_allows_active_user
     ):
         resp_ok = client.get("/api/v1/assets", headers={"Authorization": f"Bearer {token}"})
         assert resp_ok.status_code == 200
+
+
+def test_finops_scan_rbac_blocks_staff_and_lead_with_403() -> None:
+    try:
+        for role_ctx in (_staff_ctx, _lead_ctx):
+            app.dependency_overrides[get_auth_context] = role_ctx
+            resp = client.post("/api/v1/finops/scan")
+            assert resp.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_finops_scan_offline_returns_503() -> None:
+    app.dependency_overrides[get_auth_context] = _finops_ctx
+    try:
+        with patch("app.main.httpx.post", side_effect=httpx.ConnectError("connection refused")):
+            resp = client.post("/api/v1/finops/scan")
+            assert resp.status_code == 503
+            assert resp.json() == {"online": False, "detail": "FinOps AI plugin is offline"}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_finops_scan_online_returns_200_with_plugin_payload() -> None:
+    app.dependency_overrides[get_auth_context] = _finops_ctx
+    mock_resp = MagicMock()
+    mock_resp.is_success = True
+    mock_resp.json.return_value = {
+        "status": "ok",
+        "created_count": 0,
+        "skipped_existing_open": 32,
+        "breakdown": {"zombie_vm": 20, "orphaned": 6, "unused_saas": 6},
+    }
+    try:
+        with patch("app.main.httpx.post", return_value=mock_resp) as mock_post:
+            resp = client.post("/api/v1/finops/scan")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["online"] is True
+            assert data["created_count"] == 0
+            assert data["skipped_existing_open"] == 32
+            mock_post.assert_called_once()
+            assert mock_post.call_args.kwargs.get("timeout") == 180.0
+    finally:
+        app.dependency_overrides.clear()
