@@ -17,6 +17,7 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 from app.auth import AuthContext, apply_rls_context, get_auth_context, get_pg_dsn
+from app.chatbot import router as chatbot_router
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -37,6 +38,7 @@ app = FastAPI(
     version="0.2.0",
     description="Layer 3 business logic, H-P-D-I APIs & internal lifecycle APIs for ITAsset DX-OS.",
 )
+app.include_router(chatbot_router)
 
 
 # ---------------------------------------------------------------------------
