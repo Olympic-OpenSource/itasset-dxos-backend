@@ -35,6 +35,10 @@ services:
       PLUGIN_INFRA_URL: ${PLUGIN_INFRA_URL:-http://plugin-infra-provisioner:8002}
       PLUGIN_FINOPS_URL: ${PLUGIN_FINOPS_URL:-http://plugin-finops-ai:8003}
       DIRECT_PLUGIN_DISPATCH: ${DIRECT_PLUGIN_DISPATCH:-false}
+      METABASE_SITE_URL: ${METABASE_SITE_URL:-}
+      METABASE_EMBEDDING_SECRET: ${METABASE_EMBEDDING_SECRET:-}
+      METABASE_DEFAULT_DASHBOARD_ID: ${METABASE_DEFAULT_DASHBOARD_ID:-}
+      METABASE_EMBED_TTL_SECONDS: ${METABASE_EMBED_TTL_SECONDS:-600}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 15s
