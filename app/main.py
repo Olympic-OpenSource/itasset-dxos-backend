@@ -16,6 +16,7 @@ from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
+from app.analytics import build_metabase_embed_response, fetch_analytics_cost_summary
 from app.auth import AuthContext, apply_rls_context, get_auth_context, get_pg_dsn
 from app.chatbot import router as chatbot_router
 
@@ -232,6 +233,8 @@ def health() -> dict[str, Any]:
 @app.get("/api/v1/assets")
 def list_assets(
     status_filter: Optional[str] = Query(default=None, alias="status"),
+    limit: Optional[int] = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     with psycopg.connect(get_pg_dsn(), row_factory=dict_row) as conn:
@@ -241,7 +244,10 @@ def list_assets(
             query = """
                 SELECT id::TEXT, asset_tag, name, asset_type, status,
                        serial_or_external_id, department_id::TEXT, assigned_to::TEXT,
-                       specs, monthly_cost::FLOAT, currency, purchased_at, created_at, updated_at
+                       COALESCE(specs, '{}'::jsonb) AS specs,
+                       COALESCE(monthly_cost, 0)::FLOAT AS monthly_cost,
+                       COALESCE(UPPER(NULLIF(TRIM(currency), '')), 'USD') AS currency,
+                       purchased_at, created_at, updated_at
                   FROM assets
                  WHERE TRUE
             """
@@ -252,7 +258,11 @@ def list_assets(
             if status_filter:
                 query += " AND status = %s"
                 params.append(status_filter.upper())
-            query += " ORDER BY created_at DESC"
+            if limit is not None or offset > 0:
+                query += " ORDER BY created_at DESC LIMIT %s OFFSET %s"
+                params.extend([limit or 500, offset])
+            else:
+                query += " ORDER BY created_at DESC LIMIT 500"
 
             cur.execute(query, params)
             items = cur.fetchall()
@@ -370,6 +380,8 @@ def create_asset(
 @app.get("/api/v1/users")
 def list_users(
     is_active: Optional[bool] = Query(default=None),
+    limit: Optional[int] = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     """List users joined with departments and active_asset_count under strict RBAC."""
@@ -387,7 +399,7 @@ def list_users(
                        u.department_id::TEXT,
                        d.code AS department_code,
                        d.name AS department_name,
-                       u.is_active,
+                       COALESCE(u.is_active, TRUE) AS is_active,
                        COUNT(a.id)::INT AS active_asset_count,
                        u.created_at,
                        u.updated_at
@@ -415,7 +427,11 @@ def list_users(
                 query += " AND u.is_active = %s"
                 params.append(is_active)
 
-            query += " GROUP BY u.id, d.code, d.name ORDER BY u.username ASC"
+            if limit is not None or offset > 0:
+                query += " GROUP BY u.id, d.code, d.name ORDER BY u.username ASC LIMIT %s OFFSET %s"
+                params.extend([limit or 500, offset])
+            else:
+                query += " GROUP BY u.id, d.code, d.name ORDER BY u.username ASC LIMIT 500"
             cur.execute(query, params)
             items = cur.fetchall()
 
@@ -899,7 +915,7 @@ def _probe_finops_plugin() -> bool:
         return False
 
 
-def _get_finops_payload(auth: AuthContext) -> dict[str, Any]:
+def _get_finops_payload(auth: AuthContext, status_filter: Optional[str] = None) -> dict[str, Any]:
     online = _probe_finops_plugin()
     if not online:
         return {"online": False, "total_savings_usd": 0, "items": []}
@@ -907,20 +923,41 @@ def _get_finops_payload(auth: AuthContext) -> dict[str, Any]:
     with psycopg.connect(get_pg_dsn(), row_factory=dict_row) as conn:
         with conn.cursor() as cur:
             apply_rls_context(cur, auth)
-            cur.execute(
-                """
+            query = """
                 SELECT fr.id::TEXT, fr.asset_id::TEXT, a.asset_tag, a.name AS asset_name, a.asset_type,
-                       fr.recommendation_type, fr.current_monthly_cost::FLOAT,
-                       fr.estimated_monthly_savings::FLOAT, fr.confidence_score::FLOAT,
-                       fr.rationale, fr.ai_model, fr.status, fr.created_at, fr.resolved_at
+                       fr.recommendation_type,
+                       COALESCE(fr.current_monthly_cost, 0)::FLOAT AS current_monthly_cost,
+                       COALESCE(fr.estimated_monthly_savings, 0)::FLOAT AS estimated_monthly_savings,
+                       COALESCE(UPPER(NULLIF(TRIM(a.currency), '')), 'USD') AS currency,
+                       fr.confidence_score::FLOAT,
+                       fr.rationale, fr.ai_model, fr.status, fr.created_at, fr.resolved_at,
+                       COALESCE(fr.resolved_at, fr.created_at) AS updated_at
                   FROM finops_recommendations fr
                   LEFT JOIN assets a ON a.id = fr.asset_id
-                 ORDER BY fr.created_at DESC
-                """
-            )
+                 WHERE TRUE
+            """
+            params: list[Any] = []
+            if status_filter:
+                query += " AND UPPER(fr.status) = %s"
+                params.append(status_filter.strip().upper())
+            query += " ORDER BY fr.created_at DESC"
+            cur.execute(query, params)
             items = cur.fetchall()
-    total_savings = round(sum(float(i["estimated_monthly_savings"]) for i in items if i["status"] == "OPEN"), 2)
-    return {"online": True, "total_savings_usd": total_savings, "items": items}
+    estimated_savings = round(
+        sum(float(i["estimated_monthly_savings"] or 0) for i in items if (i.get("status") or "").upper() == "OPEN"),
+        2,
+    )
+    realized_savings = round(
+        sum(float(i["estimated_monthly_savings"] or 0) for i in items if (i.get("status") or "").upper() == "EXECUTED"),
+        2,
+    )
+    return {
+        "online": True,
+        "total_savings_usd": estimated_savings,
+        "estimated_savings_usd": estimated_savings,
+        "realized_savings_usd": realized_savings,
+        "items": items,
+    }
 
 
 @app.get("/api/v1/finops/status")
@@ -929,8 +966,24 @@ def get_finops_status(auth: AuthContext = Depends(get_auth_context)) -> dict[str
 
 
 @app.get("/api/v1/finops/recommendations")
-def get_finops_recommendations(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
-    return _get_finops_payload(auth)
+def get_finops_recommendations(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    return _get_finops_payload(auth, status_filter=status_filter)
+
+
+@app.get("/api/v1/analytics/costs/summary")
+def get_analytics_costs_summary(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    return fetch_analytics_cost_summary(auth)
+
+
+@app.get("/api/v1/analytics/metabase/embed")
+def get_metabase_embed(
+    dashboard_id: Optional[int] = Query(default=None, ge=1),
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    return build_metabase_embed_response(auth, dashboard_id=dashboard_id)
 
 
 @app.post("/api/v1/finops/scan")
