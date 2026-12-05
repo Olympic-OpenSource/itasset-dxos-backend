@@ -5,13 +5,13 @@ import os
 import secrets
 import uuid
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
 import httpx
 import psycopg
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
@@ -19,6 +19,9 @@ from pydantic import BaseModel, Field
 from app.analytics import build_metabase_embed_response, fetch_analytics_cost_summary
 from app.auth import AuthContext, apply_rls_context, get_auth_context, get_pg_dsn
 from app.chatbot import router as chatbot_router
+from app.finops_csv import build_finops_csv, export_filename
+from app.pricing import load_sandbox_quote
+from app.ttl import annotate_asset_ttl, spec_cpu_and_memory
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -75,6 +78,8 @@ class CreateAssetRequest(BaseModel):
     spec: RequestSpec
     ttl_days: float
     reason: str
+    renewal: bool = False
+    source_asset_id: Optional[str] = None
 
 
 class RequestDecisionBody(BaseModel):
@@ -116,11 +121,6 @@ def _as_uuid_or_none(value: Optional[str]) -> Optional[str]:
     with suppress(ValueError):
         return str(uuid.UUID(value))
     return None
-
-
-def estimate_monthly_cost(cpu: float, memory_mb: int) -> float:
-    """Deterministic monthly cost estimate (USD) from requested vCPU and RAM."""
-    return round(cpu * 20.0 + (memory_mb / 1024.0) * 5.0, 2)
 
 
 def validate_poka_yoke_limits(req: CreateAssetRequest) -> None:
@@ -265,7 +265,7 @@ def list_assets(
                 query += " ORDER BY created_at DESC LIMIT 500"
 
             cur.execute(query, params)
-            items = cur.fetchall()
+            items = [annotate_asset_ttl(row) for row in cur.fetchall()]
 
     return {"items": items, "count": len(items)}
 
@@ -471,57 +471,106 @@ def create_request(
             detail="User account is not provisioned in PostgreSQL users table",
         )
 
-    est_cost = estimate_monthly_cost(body.spec.cpu, body.spec.memory_mb)
-    requested_specs = {
-        "asset_name": body.asset_name,
-        "cpu": body.spec.cpu,
-        "memory_mb": body.spec.memory_mb,
-        "ttl_days": body.ttl_days,
-        "estimated_monthly_cost": est_cost,
-    }
+    cpu = body.spec.cpu
+    memory_mb = body.spec.memory_mb
+    source_asset_id = _as_uuid_or_none(body.source_asset_id) if body.renewal else None
 
     with psycopg.connect(get_pg_dsn(), autocommit=False, row_factory=dict_row) as conn:
         with conn.cursor() as cur:
             apply_rls_context(cur, auth)
 
-            if auth.department_id:
-                cur.execute(
-                    "SELECT budget_limit::FLOAT FROM departments WHERE id = %s::UUID",
-                    (auth.department_id,),
-                )
-                dept_row = cur.fetchone()
-                budget_limit = dept_row["budget_limit"] if dept_row else 0.0
-                if budget_limit > 0:
-                    cur.execute(
-                        """
-                        SELECT COALESCE(SUM(monthly_cost), 0)::FLOAT AS current_spend
-                          FROM assets
-                         WHERE department_id = %s::UUID
-                           AND status <> 'REVOKED'
-                        """,
-                        (auth.department_id,),
+            if body.renewal:
+                if not source_asset_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Poka-yoke: renewal requires source_asset_id",
                     )
-                    current_spend = cur.fetchone()["current_spend"]
-                    if current_spend + est_cost > budget_limit:
-                        raise HTTPException(
-                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            detail=(
-                                f"Poka-yoke: department budget exceeded "
-                                f"(current=${current_spend:.2f} + estimated=${est_cost:.2f} > limit=${budget_limit:.2f})"
-                            ),
-                        )
+                cur.execute(
+                    """
+                    SELECT id::TEXT, asset_tag, name, asset_type, specs,
+                           assigned_to::TEXT AS assigned_to
+                      FROM assets
+                     WHERE id = %s::UUID
+                    """,
+                    (source_asset_id,),
+                )
+                source = cur.fetchone()
+                if not source:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
+                if auth.role == "Staff" and source["assigned_to"] != auth.user_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="You can only renew assets assigned to you",
+                    )
+                copied_cpu, copied_memory = spec_cpu_and_memory(source["specs"] or {})
+                if copied_cpu is None or copied_memory is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Poka-yoke: source asset has no CPU/RAM configuration to renew",
+                    )
+                cpu = copied_cpu
+                memory_mb = copied_memory
+                if cpu > 4 or memory_mb > 4096:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Poka-yoke: source asset exceeds sandbox CPU/RAM limits",
+                    )
+
+            quote = load_sandbox_quote(
+                cur,
+                department_id=auth.department_id,
+                cpu=cpu,
+                memory_mb=memory_mb,
+                ttl_days=body.ttl_days,
+                lock_department=True,
+            )
+            if not quote["available"]:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Poka-yoke: no matching cloud_pricing row for this CPU/RAM",
+                )
+            if not quote["within_budget"]:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        "Poka-yoke: department budget exceeded "
+                        f"(current=${quote['current_spend']:.2f} + pending=${quote['pending_commit']:.2f} "
+                        f"+ estimated=${quote['estimated_period_cost']:.2f} > limit=${quote['budget_limit']:.2f})"
+                    ),
+                )
+
+            est_cost = float(quote["estimated_period_cost"])
+            requested_specs = {
+                "asset_name": body.asset_name,
+                "cpu": cpu,
+                "memory_mb": memory_mb,
+                "ttl_days": body.ttl_days,
+                "estimated_monthly_cost": est_cost,
+                "estimated_period_cost": est_cost,
+                "currency": quote["currency"],
+                "provider": quote["provider"],
+                "region": quote["region"],
+                "instance_type": quote["instance_type"],
+                "hourly_price": quote["hourly_price"],
+                "catalog_monthly_price": quote["catalog_monthly_price"],
+                "price_unit": "hour",
+                "renewal": bool(body.renewal),
+                "source_asset_id": source_asset_id,
+            }
 
             cur.execute(
                 """
                 INSERT INTO asset_requests (
-                    requester_id, department_id, request_type, requested_specs, justification, status
+                    requester_id, department_id, asset_id, request_type,
+                    requested_specs, justification, status
                 )
-                VALUES (%s::UUID, %s::UUID, %s, %s::JSONB, %s, 'PENDING')
+                VALUES (%s::UUID, %s::UUID, %s::UUID, %s, %s::JSONB, %s, 'PENDING')
                 RETURNING id::TEXT, status, created_at
                 """,
                 (
                     auth.user_id,
                     auth.department_id,
+                    source_asset_id,
                     body.asset_type,
                     psycopg.types.json.Jsonb(requested_specs),
                     body.reason.strip(),
@@ -575,8 +624,125 @@ def create_request(
         "id": request_id,
         "status": created["status"],
         "estimated_monthly_cost": est_cost,
+        "estimated_period_cost": est_cost,
+        "currency": requested_specs.get("currency"),
+        "provider": requested_specs.get("provider"),
+        "region": requested_specs.get("region"),
+        "instance_type": requested_specs.get("instance_type"),
+        "hourly_price": requested_specs.get("hourly_price"),
         "audit_hash": audit_hash,
         "webhook": webhook_res,
+    }
+
+
+@app.get("/api/v1/sandbox/quote")
+def get_sandbox_quote(
+    cpu: float = Query(gt=0, le=4),
+    memory_mb: int = Query(gt=0, le=4096),
+    ttl_days: float = Query(gt=0, le=14),
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Live quote for the caller's own department. Price comes from cloud_pricing."""
+    if not auth.department_id and auth.role not in ("IT_Admin", "FinOps"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Department is not assigned")
+    with psycopg.connect(get_pg_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            apply_rls_context(cur, auth)
+            return load_sandbox_quote(
+                cur,
+                department_id=auth.department_id,
+                cpu=cpu,
+                memory_mb=memory_mb,
+                ttl_days=ttl_days,
+                lock_department=False,
+            )
+
+
+@app.get("/api/v1/dashboard/summary")
+def get_dashboard_summary(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Role-scoped home metrics. Cards the role cannot see are marked unauthorized and not queried broadly."""
+    if not auth.user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is not provisioned")
+
+    can_dept = auth.role in ("Lead", "IT_Admin")
+    can_savings = auth.role in ("FinOps", "IT_Admin")
+
+    with psycopg.connect(get_pg_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            apply_rls_context(cur, auth)
+            cur.execute(
+                """
+                SELECT COUNT(*)::INT AS n
+                  FROM asset_requests
+                 WHERE requester_id = %s::UUID
+                   AND status = 'PENDING'
+                """,
+                (auth.user_id,),
+            )
+            my_pending = int(cur.fetchone()["n"])
+
+            dept_pending = None
+            if can_dept:
+                if auth.role == "Lead":
+                    cur.execute(
+                        """
+                        SELECT COUNT(*)::INT AS n
+                          FROM asset_requests
+                         WHERE status = 'PENDING'
+                           AND department_id = %s::UUID
+                        """,
+                        (auth.department_id,),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT COUNT(*)::INT AS n
+                          FROM asset_requests
+                         WHERE status = 'PENDING'
+                        """
+                    )
+                dept_pending = int(cur.fetchone()["n"])
+
+            expiring_sql = """
+                SELECT COUNT(*)::INT AS n
+                  FROM assets
+                 WHERE NULLIF(specs->>'expires_at', '') IS NOT NULL
+                   AND (specs->>'expires_at')::TIMESTAMPTZ > NOW()
+                   AND (specs->>'expires_at')::TIMESTAMPTZ <= NOW() + INTERVAL '2 days'
+            """
+            expiring_params: list[Any] = []
+            if auth.role == "Staff":
+                expiring_sql += " AND assigned_to = %s::UUID"
+                expiring_params.append(auth.user_id)
+            elif auth.role == "Lead":
+                expiring_sql += " AND department_id = %s::UUID"
+                expiring_params.append(auth.department_id)
+            cur.execute(expiring_sql, expiring_params)
+            expiring = int(cur.fetchone()["n"])
+
+            open_savings = None
+            if can_savings:
+                cur.execute(
+                    """
+                    SELECT COALESCE(SUM(estimated_monthly_savings), 0)::FLOAT AS total
+                      FROM finops_recommendations
+                     WHERE UPPER(status) = 'OPEN'
+                    """
+                )
+                open_savings = round(float(cur.fetchone()["total"]), 2)
+
+    return {
+        "my_pending_requests": {"authorized": True, "count": my_pending},
+        "department_pending_requests": {
+            "authorized": can_dept,
+            "count": dept_pending,
+        },
+        "expiring_assets": {"authorized": True, "count": expiring},
+        "open_finops_savings": {
+            "authorized": can_savings,
+            "amount": open_savings,
+            "currency": "USD" if can_savings else None,
+        },
     }
 
 
@@ -626,7 +792,29 @@ def _process_request_decision(
             linked_asset_id = req_row["asset_id"]
             specs = req_row["requested_specs"] or {}
 
-            if action == "APPROVE" and not linked_asset_id:
+            if action == "APPROVE" and specs.get("renewal"):
+                if not linked_asset_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Renewal request is missing the source asset",
+                    )
+                ttl_days = float(specs.get("ttl_days") or 0)
+                new_expiry = (datetime.now(timezone.utc) + timedelta(days=ttl_days)).isoformat()
+                cur.execute(
+                    """
+                    UPDATE assets
+                       SET specs = COALESCE(specs, '{}'::jsonb) || %s::jsonb,
+                           updated_at = NOW()
+                     WHERE id = %s::UUID
+                    """,
+                    (
+                        psycopg.types.json.Jsonb(
+                            {"expires_at": new_expiry, "renewed_from_request": request_id}
+                        ),
+                        linked_asset_id,
+                    ),
+                )
+            elif action == "APPROVE" and not linked_asset_id:
                 cur.execute(
                     "SELECT username FROM users WHERE id = %s::UUID",
                     (req_row["requester_id"],),
@@ -971,6 +1159,42 @@ def get_finops_recommendations(
     auth: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     return _get_finops_payload(auth, status_filter=status_filter)
+
+
+@app.get("/api/v1/finops/recommendations/export")
+def export_finops_recommendations(auth: AuthContext = Depends(get_auth_context)) -> Response:
+    """Download every OPEN recommendation visible to this role. Closed rows are excluded."""
+    if auth.role not in ("FinOps", "IT_Admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only FinOps or IT_Admin can export recommendations",
+        )
+    with psycopg.connect(get_pg_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            apply_rls_context(cur, auth)
+            cur.execute(
+                """
+                SELECT fr.recommendation_type, fr.status, fr.rationale, fr.created_at,
+                       COALESCE(fr.current_monthly_cost, 0)::FLOAT AS current_monthly_cost,
+                       COALESCE(fr.estimated_monthly_savings, 0)::FLOAT AS estimated_monthly_savings,
+                       COALESCE(UPPER(NULLIF(TRIM(a.currency), '')), 'USD') AS currency,
+                       a.asset_tag,
+                       a.specs->>'provider' AS provider,
+                       d.name AS department_name
+                  FROM finops_recommendations fr
+                  LEFT JOIN assets a ON a.id = fr.asset_id
+                  LEFT JOIN departments d ON d.id = a.department_id
+                 WHERE UPPER(fr.status) = 'OPEN'
+                 ORDER BY fr.created_at DESC
+                """
+            )
+            items = cur.fetchall()
+    body = build_finops_csv(items)
+    return Response(
+        content=body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{export_filename()}"'},
+    )
 
 
 @app.get("/api/v1/analytics/costs/summary")
