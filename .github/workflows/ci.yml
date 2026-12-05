@@ -32,7 +32,7 @@ jobs:
       - name: Run Gitleaks secret scan
         run: |
           docker run --rm -v "${{ github.workspace }}:/repo" zricethezav/gitleaks:latest \
-            detect --source="/repo" --no-git --verbose --redact
+            detect --source="/repo" --no-git --config="/repo/.gitleaks.toml" --verbose --redact
 
   validate-backend:
     name: Validate Backend & Open Data
