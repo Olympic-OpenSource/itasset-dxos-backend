@@ -10,6 +10,7 @@ description = "Allowlist synthetic test fixtures and .env.example placeholders"
 paths = [
   '''\.env\.example$''',
   '''(^|/)tests/''',
+  '''(^|/)docs/mock_responses\.json$''',
 ]
 regexes = [
   '''changeme_[a-zA-Z0-9_]+''',
