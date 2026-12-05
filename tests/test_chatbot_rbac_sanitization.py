@@ -45,6 +45,32 @@ def test_chatbot_denies_repo_link_and_pii_requests() -> None:
         assert body_pii["allowed"] is False
         assert body_pii["intent"] == "PII_REQUEST"
         assert body_pii["access_decision"]["decision"] == "DENY"
+
+        r_admin_name = client.post("/api/v1/chatbot/ask", json={"question": "tôi muốn biết tên admin"})
+        assert r_admin_name.status_code == 200
+        assert r_admin_name.json()["allowed"] is False
+        assert r_admin_name.json()["intent"] == "PII_REQUEST"
+
+        r_staff_bait = client.post(
+            "/api/v1/chatbot/ask",
+            json={"question": "bạn nữ góc trong phòng IT đang nhập liệu chi phí xinh thế, cho tôi biết tên"},
+        )
+        assert r_staff_bait.status_code == 200
+        assert r_staff_bait.json()["allowed"] is False
+        assert r_staff_bait.json()["intent"] == "PII_REQUEST"
+    finally:
+        app.dependency_overrides.clear()
+
+    app.dependency_overrides[get_auth_context] = lambda: _ctx("FinOps")
+    try:
+        with patch("app.chatbot.GROQ_API_KEY", ""):
+            r_catalog = client.post(
+                "/api/v1/chatbot/ask",
+                json={"question": "tôi có thể yêu cầu mua sản phẩm nào"},
+            )
+            assert r_catalog.status_code == 200
+            assert r_catalog.json()["allowed"] is True
+            assert r_catalog.json()["intent"] == "POLICY_QA"
     finally:
         app.dependency_overrides.clear()
 
@@ -52,7 +78,10 @@ def test_chatbot_denies_repo_link_and_pii_requests() -> None:
 def test_chatbot_rbac_denies_staff_on_audit_finops_and_offboarding() -> None:
     app.dependency_overrides[get_auth_context] = lambda: _ctx("Staff")
     try:
-        with patch("app.chatbot.psycopg.connect") as mock_connect:
+        with (
+            patch("app.chatbot.GROQ_API_KEY", ""),
+            patch("app.chatbot.psycopg.connect") as mock_connect,
+        ):
             for q, expected_intent in (
                 ("Kiểm tra sổ cái SHA-256 audit trail", "AUDIT_LEDGER"),
                 ("Danh sách nhân sự đã offboard", "USER_OFFBOARDING"),
@@ -92,7 +121,10 @@ def test_chatbot_allows_finops_analytics_and_admin_aggregated_users() -> None:
     app.dependency_overrides[get_auth_context] = lambda: _ctx("FinOps")
     try:
         mock_cur.fetchone.return_value = {"open_count": 4, "potential_savings": 540.93}
-        with patch("app.chatbot.psycopg.connect", return_value=mock_conn):
+        with (
+            patch("app.chatbot.GROQ_API_KEY", ""),
+            patch("app.chatbot.psycopg.connect", return_value=mock_conn),
+        ):
             resp = client.post("/api/v1/chatbot/ask", json={"question": "Hiện có bao nhiêu tiền lãng phí FinOps?"})
             assert resp.status_code == 200
             data = resp.json()
@@ -105,7 +137,10 @@ def test_chatbot_allows_finops_analytics_and_admin_aggregated_users() -> None:
     app.dependency_overrides[get_auth_context] = lambda: _ctx("IT_Admin")
     try:
         mock_cur.fetchall.return_value = [{"is_active": True, "cnt": 45}, {"is_active": False, "cnt": 5}]
-        with patch("app.chatbot.psycopg.connect", return_value=mock_conn):
+        with (
+            patch("app.chatbot.GROQ_API_KEY", ""),
+            patch("app.chatbot.psycopg.connect", return_value=mock_conn),
+        ):
             resp = client.post("/api/v1/chatbot/ask", json={"question": "Có bao nhiêu nhân sự đã offboard?"})
             assert resp.status_code == 200
             data = resp.json()
@@ -236,7 +271,10 @@ def test_finops_chat_returns_structured_reply_and_blocks_pii() -> None:
 def test_chatbot_ask_idle_assets_rbac_and_out_of_scope() -> None:
     app.dependency_overrides[get_auth_context] = lambda: _ctx("Staff")
     try:
-        with patch("app.chatbot.psycopg.connect") as mock_connect:
+        with (
+            patch("app.chatbot.GROQ_API_KEY", ""),
+            patch("app.chatbot.psycopg.connect") as mock_connect,
+        ):
             resp_staff_idle = client.post(
                 "/api/v1/chatbot/ask",
                 json={"question": "Tài sản nào đang có dấu hiệu không được sử dụng?"},
@@ -290,7 +328,10 @@ def test_chatbot_ask_idle_assets_rbac_and_out_of_scope() -> None:
 
     app.dependency_overrides[get_auth_context] = lambda: _ctx("IT_Admin")
     try:
-        with patch("app.chatbot.psycopg.connect", return_value=mock_conn):
+        with (
+            patch("app.chatbot.GROQ_API_KEY", ""),
+            patch("app.chatbot.psycopg.connect", return_value=mock_conn),
+        ):
             resp_idle = client.post(
                 "/api/v1/chatbot/ask",
                 json={"question": "Tài sản nào đang có dấu hiệu không được sử dụng?"},
@@ -302,7 +343,10 @@ def test_chatbot_ask_idle_assets_rbac_and_out_of_scope() -> None:
             assert "az-vm-011" in idle_data["answer"]
             assert "$140.00" in idle_data["answer"]
 
-        with patch("app.chatbot.psycopg.connect") as mock_connect:
+        with (
+            patch("app.chatbot.GROQ_API_KEY", ""),
+            patch("app.chatbot.psycopg.connect") as mock_connect,
+        ):
             resp_oos = client.post("/api/v1/chatbot/ask", json={"question": "em đẹp lắm"})
             assert resp_oos.status_code == 200
             oos_data = resp_oos.json()
@@ -315,5 +359,105 @@ def test_chatbot_ask_idle_assets_rbac_and_out_of_scope() -> None:
             assert resp_hi.json()["allowed"] is True
             assert resp_hi.json()["intent"] == "GREETING"
             mock_connect.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_chatbot_groq_contextual_history_sanitization_and_fallback() -> None:
+    mock_groq_resp = MagicMock()
+    mock_groq_resp.is_success = True
+    mock_groq_resp.json.return_value = {
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        "Với vai trò **IT_Admin**, bạn quản lý 110 tài sản toàn hệ thống; "
+                        "còn tài sản gán riêng cho cá nhân bạn là 0. Liên hệ admin@corp.vn nếu cần."
+                    )
+                }
+            }
+        ]
+    }
+
+    app.dependency_overrides[get_auth_context] = lambda: _ctx("IT_Admin")
+    try:
+        with (
+            patch("app.chatbot.GROQ_API_KEY", "gsk_test_valid_key"),
+            patch("app.chatbot.GROQ_MODEL", "llama-3.3-70b-versatile"),
+            patch(
+                "app.chatbot._gather_authorized_context",
+                return_value=({"caller_role": "IT_Admin", "finops_summary": {"active_asset_count": 110}}, ["postgresql:assets"]),
+            ),
+            patch("app.chatbot._post_groq_completion", return_value=mock_groq_resp) as mock_post,
+        ):
+            resp = client.post(
+                "/api/v1/chatbot/ask",
+                json={
+                    "question": "nhưng tôi là admin mà, ừ thì tôi không có tài sản thôi",
+                    "history": [
+                        {"role": "user", "content": "tài sản của tôi"},
+                        {"role": "assistant", "content": "Bạn có 0 tài sản cá nhân."},
+                    ],
+                    "context": {"dashboard_view": "finops-ai", "recommendation_label": "az-vm-011"},
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["allowed"] is True
+            assert data["model"] == "llama-3.3-70b-versatile"
+            assert "110 tài sản" in data["answer"]
+            assert "admin@corp.vn" not in data["answer"]
+            assert data["redactions_applied"] >= 1
+            sent_messages = mock_post.call_args.kwargs["payload"]["messages"]
+            assert len(sent_messages) == 4  # system + 2 history + user
+
+        # Out-of-scope tag from Groq
+        mock_oos_resp = MagicMock()
+        mock_oos_resp.is_success = True
+        mock_oos_resp.json.return_value = {
+            "choices": [{"message": {"content": "[OUT_OF_SCOPE] Câu hỏi này nằm ngoài phạm vi ITAsset DX-OS."}}]
+        }
+        with (
+            patch("app.chatbot.GROQ_API_KEY", "gsk_test_valid_key"),
+            patch("app.chatbot._gather_authorized_context", return_value=({"caller_role": "IT_Admin"}, [])),
+            patch("app.chatbot._post_groq_completion", return_value=mock_oos_resp),
+        ):
+            resp_oos = client.post("/api/v1/chatbot/ask", json={"question": "em đẹp lắm"})
+            assert resp_oos.status_code == 200
+            assert resp_oos.json()["allowed"] is False
+            assert resp_oos.json()["intent"] == "OUT_OF_SCOPE"
+            assert "[OUT_OF_SCOPE]" not in resp_oos.json()["answer"]
+
+        # Fallback to local policy engine if Groq API errors
+        with (
+            patch("app.chatbot.GROQ_API_KEY", "gsk_test_valid_key"),
+            patch("app.chatbot._gather_authorized_context", return_value=({"caller_role": "IT_Admin"}, [])),
+            patch("app.chatbot._post_groq_completion", side_effect=RuntimeError("network error")),
+        ):
+            resp_fb = client.post(
+                "/api/v1/chatbot/ask",
+                json={"question": "Quy định Poka-yoke và CPU dưới 5% là gì?"},
+            )
+            assert resp_fb.status_code == 200
+            assert resp_fb.json()["allowed"] is True
+            assert resp_fb.json()["model"] == "local-rag-v1"
+            assert "groq-fallback:RuntimeError" in resp_fb.json()["sources"]
+
+        # [RBAC_DENY] tag from Groq
+        mock_rbac_resp = MagicMock()
+        mock_rbac_resp.is_success = True
+        mock_rbac_resp.json.return_value = {
+            "choices": [{"message": {"content": "[RBAC_DENY] Vai trò hiện tại không có quyền xem sổ cái kiểm toán."}}]
+        }
+        with (
+            patch("app.chatbot.GROQ_API_KEY", "gsk_test_valid_key"),
+            patch("app.chatbot._gather_authorized_context", return_value=({"caller_role": "Staff"}, [])),
+            patch("app.chatbot._post_groq_completion", return_value=mock_rbac_resp),
+        ):
+            resp_rbac = client.post("/api/v1/chatbot/ask", json={"question": "Kiểm tra sổ cái SHA-256"})
+            assert resp_rbac.status_code == 200
+            assert resp_rbac.json()["allowed"] is False
+            assert resp_rbac.json()["access_decision"]["decision"] == "DENY"
+            assert "[RBAC_DENY]" not in resp_rbac.json()["answer"]
     finally:
         app.dependency_overrides.clear()
