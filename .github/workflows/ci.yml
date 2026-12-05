@@ -14,10 +14,31 @@ on:
       - dev
       - main
 
-jobs:
-  validate-backend:
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo" zricethezav/gitleaks:latest \
+            detect --source="/repo" --verbose --redact
+
+  validate-backend:
+    name: Validate Backend & Open Data
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,18 +46,12 @@ jobs:
       - name: Check SPDX Apache-2.0 headers
         run: bash scripts/check_spdx.sh
 
-      - name: Set up Python 3.12 (with pip cache)
-        if: hashFiles('requirements.txt') != ''
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: "pip"
-
-      - name: Set up Python 3.12 (without pip cache)
-        if: hashFiles('requirements.txt') == ''
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+          cache-dependency-path: "requirements.txt"
 
       - name: Install Python dependencies
         run: |
@@ -45,6 +60,14 @@ jobs:
             pip install -r requirements.txt pytest
           else
             pip install pytest
+          fi
+
+      - name: Audit open datasets (NV-18 CSV gates)
+        run: |
+          if [ -f scripts/audit_nv18_csv.py ]; then
+            python scripts/audit_nv18_csv.py
+          else
+            echo "Skipping audit_nv18_csv.py: not found."
           fi
 
       - name: Run pytest
@@ -66,19 +89,39 @@ jobs:
             echo "Skipping docker compose config: docker-compose.yml not found."
           fi
 
-      - name: Build Docker images (no push)
-        run: |
-          if [ -f Dockerfile ]; then
-            echo "Building root Dockerfile..."
-            docker build -t itasset-backend:ci .
-          else
-            echo "Skipping root Dockerfile: not found."
-          fi
+  docker-smoke-check:
+    name: Docker Build Smoke Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Backend Docker image (no push)
+        if: hashFiles('Dockerfile') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          tags: itasset-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build Plugin Docker images (no push)
+        run: |
           for plugin_dir in plugins/*/; do
             if [ -f "${plugin_dir}Dockerfile" ]; then
               plugin_name="$(basename "${plugin_dir}")"
               echo "Building plugin image: ${plugin_name}"
-              docker build -t "itasset-plugin-${plugin_name}:ci" "${plugin_dir}"
+              docker buildx build \
+                --file "${plugin_dir}Dockerfile" \
+                --tag "itasset-plugin-${plugin_name}:ci" \
+                --cache-from "type=gha,scope=plugin-${plugin_name}" \
+                --cache-to "type=gha,mode=max,scope=plugin-${plugin_name}" \
+                --load \
+                "${plugin_dir}"
             fi
           done
