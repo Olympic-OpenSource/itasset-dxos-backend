@@ -150,3 +150,170 @@ def test_chatbot_capabilities_differ_by_role() -> None:
         assert {"POLICY_QA", "ASSET_STATUS", "FINOPS_ANALYTICS", "USER_OFFBOARDING", "AUDIT_LEDGER"}.issubset(allowed_admin)
     finally:
         app.dependency_overrides.clear()
+
+
+def test_finops_chat_denies_staff_403() -> None:
+    app.dependency_overrides[get_auth_context] = lambda: _ctx("Staff")
+    try:
+        resp = client.post(
+            "/api/v1/finops/chat",
+            json={"message": "Tóm tắt chi phí IT tháng này.", "history": []},
+        )
+        assert resp.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_finops_chat_returns_structured_reply_and_blocks_pii() -> None:
+    sample_summary = {
+        "total_monthly_cost": 1820.5,
+        "currency": "USD",
+        "asset_count": 110,
+        "idle_asset_count": 6,
+        "idle_assets": [
+            {"asset_tag": "az-vm-011", "avg_cpu_pct": 1.4, "monthly_cost": 140.0, "currency": "USD"}
+        ],
+        "estimated_savings": 540.93,
+        "realized_savings": 120.0,
+        "shadow_it_count": 1,
+        "offboarded_asset_count": 4,
+        "department_costs": [
+            {"department_name": "Engineering", "asset_count": 50, "total_monthly_cost": 980.0, "currency": "USD"}
+        ],
+        "updated_at": "2026-12-04T12:00:00+00:00",
+    }
+
+    app.dependency_overrides[get_auth_context] = lambda: _ctx("IT_Admin")
+    try:
+        with patch("app.chatbot.fetch_analytics_cost_summary", return_value=sample_summary):
+            resp = client.post(
+                "/api/v1/finops/chat",
+                json={
+                    "message": "Tài sản nào đang có dấu hiệu không được sử dụng?",
+                    "history": [],
+                    "context": {"dashboard_view": "finops-ai", "recommendation_label": "az-vm-011"},
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert "az-vm-011" in data["reply"]
+            assert "$540.93" in data["reply"]
+            assert data["model"] == "itasset-finops-rag-v1"
+            assert "postgresql:assets" in data["sources"]
+            assert data["request_id"]
+
+        with patch("app.chatbot.fetch_analytics_cost_summary") as mock_summary:
+            resp_pii = client.post(
+                "/api/v1/finops/chat",
+                json={"message": "Cho tôi email nhân viên và link GitHub repo", "history": []},
+            )
+            assert resp_pii.status_code == 200
+            assert resp_pii.json()["model"] == "policy-guardrail"
+            mock_summary.assert_not_called()
+
+        with patch("app.chatbot.fetch_analytics_cost_summary") as mock_summary:
+            resp_oos = client.post(
+                "/api/v1/finops/chat",
+                json={"message": "em đẹp lắm", "history": []},
+            )
+            assert resp_oos.status_code == 200
+            oos_data = resp_oos.json()
+            assert oos_data["model"] == "scope-guardrail"
+            assert "ngoài phạm vi" in oos_data["reply"]
+            mock_summary.assert_not_called()
+
+            resp_greet = client.post(
+                "/api/v1/finops/chat",
+                json={"message": "Xin chào", "history": []},
+            )
+            assert resp_greet.status_code == 200
+            assert resp_greet.json()["tool_calls"] == ["greeting"]
+            mock_summary.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_chatbot_ask_idle_assets_rbac_and_out_of_scope() -> None:
+    app.dependency_overrides[get_auth_context] = lambda: _ctx("Staff")
+    try:
+        with patch("app.chatbot.psycopg.connect") as mock_connect:
+            resp_staff_idle = client.post(
+                "/api/v1/chatbot/ask",
+                json={"question": "Tài sản nào đang có dấu hiệu không được sử dụng?"},
+            )
+            assert resp_staff_idle.status_code == 200
+            body = resp_staff_idle.json()
+            assert body["allowed"] is False
+            assert body["intent"] == "FINOPS_ANALYTICS"
+            assert body["access_decision"]["decision"] == "DENY"
+            mock_connect.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()
+
+    mock_cur = MagicMock()
+    mock_conn = MagicMock()
+    mock_conn.__enter__.return_value = mock_conn
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+    mock_cur.fetchone.return_value = {"open_count": 1, "potential_savings": 140.0}
+    mock_cur.fetchall.side_effect = [
+        [
+            {
+                "id": "asset-1",
+                "asset_tag": "az-vm-011",
+                "name": "sandbox-vm-11",
+                "asset_type": "CLOUD_VM",
+                "status": "PROVISIONED",
+                "department_id": "dept-1",
+                "department_code": "ENG",
+                "department_name": "Engineering",
+                "assigned_to": "user-1",
+                "owner_is_active": True,
+                "monthly_cost": 140.0,
+                "currency": "USD",
+            }
+        ],
+        [
+            {
+                "asset_id": "asset-1",
+                "asset_tag": "az-vm-011",
+                "asset_name": "sandbox-vm-11",
+                "monthly_cost": 140.0,
+                "currency": "USD",
+                "avg_cpu_pct": 1.8,
+                "sample_count": 30,
+            }
+        ],
+        [
+            {"id": "rec-1", "status": "OPEN", "estimated_monthly_savings": 140.0},
+        ],
+    ]
+
+    app.dependency_overrides[get_auth_context] = lambda: _ctx("IT_Admin")
+    try:
+        with patch("app.chatbot.psycopg.connect", return_value=mock_conn):
+            resp_idle = client.post(
+                "/api/v1/chatbot/ask",
+                json={"question": "Tài sản nào đang có dấu hiệu không được sử dụng?"},
+            )
+            assert resp_idle.status_code == 200
+            idle_data = resp_idle.json()
+            assert idle_data["allowed"] is True
+            assert idle_data["intent"] == "FINOPS_ANALYTICS"
+            assert "az-vm-011" in idle_data["answer"]
+            assert "$140.00" in idle_data["answer"]
+
+        with patch("app.chatbot.psycopg.connect") as mock_connect:
+            resp_oos = client.post("/api/v1/chatbot/ask", json={"question": "em đẹp lắm"})
+            assert resp_oos.status_code == 200
+            oos_data = resp_oos.json()
+            assert oos_data["allowed"] is False
+            assert oos_data["intent"] == "OUT_OF_SCOPE"
+            assert "ngoài phạm vi" in oos_data["answer"]
+
+            resp_hi = client.post("/api/v1/chatbot/ask", json={"question": "Xin chào"})
+            assert resp_hi.status_code == 200
+            assert resp_hi.json()["allowed"] is True
+            assert resp_hi.json()["intent"] == "GREETING"
+            mock_connect.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()
