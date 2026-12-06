@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: Apache-2.0
+
+networks:
+  dxos-net:
+    name: dxos-net
+    external: true
+
+volumes:
+  qdrant_data:
+  ollama_data:
+
+services:
+  itasset-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: itasset-backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-changeme_internal_api_token}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-itasset_dxos}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-app_user}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-changeme_postgres_app_password}
+      KEYCLOAK_URL: ${KEYCLOAK_URL:-http://keycloak:8080}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-itasset-core}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-backend-service}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-changeme_keycloak_client_secret}
+      N8N_WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://n8n:5678/webhook/itasset-events}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-changeme_n8n_webhook_secret}
+      PLUGIN_IAM_URL: ${PLUGIN_IAM_URL:-http://plugin-iam-lifecycle:8001}
+      PLUGIN_INFRA_URL: ${PLUGIN_INFRA_URL:-http://plugin-infra-provisioner:8002}
+      PLUGIN_FINOPS_URL: ${PLUGIN_FINOPS_URL:-http://plugin-finops-ai:8003}
+      DIRECT_PLUGIN_DISPATCH: ${DIRECT_PLUGIN_DISPATCH:-false}
+      METABASE_SITE_URL: ${METABASE_SITE_URL:-}
+      METABASE_EMBEDDING_SECRET: ${METABASE_EMBEDDING_SECRET:-}
+      METABASE_DEFAULT_DASHBOARD_ID: ${METABASE_DEFAULT_DASHBOARD_ID:-}
+      METABASE_EMBED_TTL_SECONDS: ${METABASE_EMBED_TTL_SECONDS:-600}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - dxos-net
+
+  plugin-iam-lifecycle:
+    build:
+      context: ./plugins/iam-lifecycle
+      dockerfile: Dockerfile
+    container_name: itasset-plugin-iam-lifecycle
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      KEYCLOAK_URL: ${KEYCLOAK_URL:-http://keycloak:8080}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-itasset-core}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-backend-service}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-changeme_keycloak_client_secret}
+      KEYCLOAK_ADMIN_USER: ${KEYCLOAK_ADMIN_USER:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-changeme_keycloak_admin_password}
+      KEYCLOAK_AUTH_MODE: ${KEYCLOAK_AUTH_MODE:-client_credentials}
+      BACKEND_BASE_URL: ${BACKEND_BASE_URL:-http://itasset-backend:8000}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-changeme_internal_api_token}
+      N8N_ALERT_WEBHOOK_URL: ${N8N_ALERT_WEBHOOK_URL:-}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-changeme_n8n_webhook_secret}
+    depends_on:
+      itasset-backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks:
+      - dxos-net
+
+  plugin-infra-provisioner:
+    build:
+      context: ./plugins/infra-provisioner
+      dockerfile: Dockerfile
+    container_name: itasset-plugin-infra-provisioner
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      BACKEND_BASE_URL: ${BACKEND_BASE_URL:-http://itasset-backend:8000}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-changeme_internal_api_token}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-nginx:alpine}
+      SANDBOX_NETWORK: ${SANDBOX_NETWORK:-dxos-net}
+      SWEEP_INTERVAL_SECONDS: ${SWEEP_INTERVAL_SECONDS:-60}
+    depends_on:
+      itasset-backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks:
+      - dxos-net
+
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    container_name: itasset-qdrant
+    profiles: ["plugin-finops"]
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - dxos-net
+
+  ollama:
+    image: ollama/ollama:0.5.13
+    container_name: itasset-ollama
+    profiles: ["plugin-finops"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 2560M
+    networks:
+      - dxos-net
+
+  plugin-finops-ai:
+    build:
+      context: ./plugins/finops-ai
+      dockerfile: Dockerfile
+    container_name: itasset-plugin-finops-ai
+    profiles: ["plugin-finops"]
+    restart: unless-stopped
+    ports:
+      - "8003:8003"
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-itasset_dxos}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-app_user}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-changeme_postgres_app_password}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_COLLECTION_NAME: ${QDRANT_COLLECTION_NAME:-itasset_policies}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+    networks:
+      - dxos-net

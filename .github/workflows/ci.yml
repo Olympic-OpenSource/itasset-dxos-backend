@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+      - "feat/**"
+      - "data/**"
+  pull_request:
+    branches:
+      - dev
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Gitleaks secret scan
+        run: |
+          docker run --rm -w /repo -v "${{ github.workspace }}:/repo" zricethezav/gitleaks:latest \
+            dir . --config=".gitleaks.toml" --verbose --redact
+
+  validate-backend:
+    name: Validate Backend & Open Data
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check SPDX Apache-2.0 headers
+        run: bash scripts/check_spdx.sh
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt pytest
+          else
+            pip install pytest
+          fi
+
+      - name: Audit open datasets (NV-18 CSV gates)
+        run: |
+          if [ -f scripts/audit_nv18_csv.py ]; then
+            python scripts/audit_nv18_csv.py
+          else
+            echo "Skipping audit_nv18_csv.py: not found."
+          fi
+
+      - name: Run pytest
+        run: |
+          if [ -d tests ]; then
+            pytest -v
+          else
+            echo "Skipping pytest: tests/ directory not found."
+          fi
+
+      - name: Validate Docker Compose configuration
+        run: |
+          if [ -f .env.example ] && [ ! -f .env ]; then
+            cp .env.example .env
+          fi
+          if [ -f docker-compose.yml ]; then
+            docker compose config -q
+          else
+            echo "Skipping docker compose config: docker-compose.yml not found."
+          fi
+
+  docker-smoke-check:
+    name: Docker Build Smoke Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Backend Docker image (no push)
+        if: hashFiles('Dockerfile') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          tags: itasset-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build Plugin Docker images (no push)
+        run: |
+          for plugin_dir in plugins/*/; do
+            if [ -f "${plugin_dir}Dockerfile" ]; then
+              plugin_name="$(basename "${plugin_dir}")"
+              echo "Building plugin image: ${plugin_name}"
+              docker buildx build \
+                --file "${plugin_dir}Dockerfile" \
+                --tag "itasset-plugin-${plugin_name}:ci" \
+                --cache-from "type=gha,scope=plugin-${plugin_name}" \
+                --cache-to "type=gha,mode=max,scope=plugin-${plugin_name}" \
+                --load \
+                "${plugin_dir}"
+            fi
+          done
