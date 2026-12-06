@@ -8,7 +8,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from app.auth import AuthContext, decode_bearer_claims, get_auth_context
-from app.main import app, estimate_monthly_cost
+from app.main import app
 
 client = TestClient(app)
 
@@ -119,8 +119,19 @@ def test_poka_yoke_rejects_budget_exceeded() -> None:
     try:
         mock_cur = MagicMock()
         mock_cur.fetchone.side_effect = [
+            {
+                "provider": "azure",
+                "region": "eastus",
+                "instance_type": "Standard_B1s",
+                "vcpu": 1,
+                "memory_gb": 1.0,
+                "hourly_price": 1.0,
+                "monthly_price": 730.0,
+                "currency": "USD",
+            },
             {"budget_limit": 50.0},
             {"current_spend": 40.0},
+            {"pending_commit": 0.0},
         ]
         mock_conn = MagicMock()
         mock_conn.__enter__.return_value = mock_conn
@@ -253,8 +264,11 @@ def test_finops_offline_graceful_fallback_returns_200() -> None:
         app.dependency_overrides.clear()
 
 
-def test_estimate_monthly_cost_deterministic() -> None:
-    assert estimate_monthly_cost(2.0, 2048) == 50.0
+def test_period_cost_uses_hourly_price_not_hardcoded_formula() -> None:
+    from app.pricing import period_cost_usd
+
+    assert period_cost_usd(0.05, 7) == round(0.05 * 24 * 7, 2)
+    assert period_cost_usd(0.05, 7) != round(2.0 * 20.0 + (2048 / 1024.0) * 5.0, 2)
 
 
 def test_get_auth_context_blocks_offboarded_inactive_user_and_allows_active_user() -> None:
