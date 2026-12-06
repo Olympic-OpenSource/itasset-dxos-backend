@@ -556,18 +556,21 @@ def _query_authorized_summary(intent: str, auth: AuthContext, scope: str, questi
     return "Không có dữ liệu phù hợp.", []
 
 
+_STATUS_CODE_RE = re.compile(r"[A-Z][A-Z_]{3,}")
 _NUMBER_RE = re.compile(r"\d[\d.,]*\d|\d")
 
 
 def _numbers_grounded_in_context(generated: str, context: str) -> bool:
     """Reject LLM text that states a figure the authorized context never contained (small-model hallucination guard)."""
     known = {n.rstrip(".,") for n in _NUMBER_RE.findall(context)}
-    for number in _NUMBER_RE.findall(generated):
-        number = number.rstrip(".,")
-        if number in known or (len(number) == 1 and number in "12345"):
-            continue
-        return False
-    return True
+    # Ordered-list markers ("1. ...") are formatting, not claims; every other figure must come from the context.
+    body = re.sub(r"(?m)^\s*\d+[.)]\s+", "", generated)
+    for number in _NUMBER_RE.findall(body):
+        if number.rstrip(".,") not in known:
+            return False
+    # Status codes (APPROVED, ORPHANED, ...) must also come from the context, not from the model's imagination.
+    known_codes = set(_STATUS_CODE_RE.findall(context))
+    return all(code in known_codes for code in _STATUS_CODE_RE.findall(generated))
 
 
 _REFUSAL_MARKERS = (
