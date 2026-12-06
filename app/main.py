@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from app.analytics import build_metabase_embed_response, fetch_analytics_cost_summary
 from app.auth import AuthContext, apply_rls_context, get_auth_context, get_pg_dsn
-from app.chatbot import router as chatbot_router
+from app.chatbot import finops_chat_router, router as chatbot_router
 from app.finops_csv import build_finops_csv, export_filename
 from app.pricing import load_sandbox_quote
 from app.ttl import annotate_asset_ttl, spec_cpu_and_memory
@@ -43,6 +43,7 @@ app = FastAPI(
     description="Layer 3 business logic, H-P-D-I APIs & internal lifecycle APIs for ITAsset DX-OS.",
 )
 app.include_router(chatbot_router)
+app.include_router(finops_chat_router)
 
 
 # ---------------------------------------------------------------------------
