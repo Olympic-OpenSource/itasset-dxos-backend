@@ -556,7 +556,7 @@ def _query_authorized_summary(intent: str, auth: AuthContext, scope: str, questi
     return "Không có dữ liệu phù hợp.", []
 
 
-_STATUS_CODE_RE = re.compile(r"[A-Z][A-Z_]{3,}")
+_STATUS_CODE_RE = re.compile(r"\b[A-Z][A-Z_]{3,}\b")
 _NUMBER_RE = re.compile(r"\d[\d.,]*\d|\d")
 
 
