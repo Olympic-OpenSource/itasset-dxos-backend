@@ -170,7 +170,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2560M
+          memory: ${OLLAMA_MEMORY_LIMIT:-2560M}
     networks:
       - dxos-net
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import uuid
@@ -304,6 +305,12 @@ def sanitize_output(text: str) -> tuple[str, int]:
     return text, redactions
 
 
+_POLICY_STOPWORDS = frozenset(
+    # "quy"/"chế"/"định" appear in nearly every policy heading and say nothing about the topic.
+    "là gì và của các cho có thế nào được không tôi bạn hãy xin về với một những này đó khi nếu thì để trong như quy chế định the is what of and to".split()
+)
+
+
 def _search_policies(question: str, top_k: int = 2) -> tuple[str, list[str]]:
     """Retrieve the most relevant policy sections from /data/policies/*.md."""
     if not POLICIES_DIR.is_dir():
@@ -313,8 +320,12 @@ def _search_policies(question: str, top_k: int = 2) -> tuple[str, list[str]]:
             [],
         )
 
-    terms = [t for t in re.findall(r"[a-zA-Z0-9À-ỹ_-]{2,}", question.lower()) if len(t) >= 2]
-    scored_sections: list[tuple[int, str, str]] = []
+    terms = [
+        t
+        for t in dict.fromkeys(re.findall(r"[a-zA-Z0-9À-ỹ_-]{2,}", question.lower()))
+        if t not in _POLICY_STOPWORDS
+    ]
+    candidates: list[tuple[str, str, str]] = []  # (file, lowercase text, clean text)
 
     for md_file in sorted(POLICIES_DIR.glob("*.md")):
         raw_text = md_file.read_text(encoding="utf-8", errors="replace")
@@ -323,10 +334,17 @@ def _search_policies(question: str, top_k: int = 2) -> tuple[str, list[str]]:
             clean = sec.strip()
             if not clean or clean.startswith("<!--"):
                 continue
-            low = clean.lower()
-            score = sum(1 for t in terms if t in low)
-            if score > 0:
-                scored_sections.append((score, md_file.name, clean))
+            candidates.append((md_file.name, clean.lower(), clean))
+
+    # Weight each query term by how rare it is across sections, so generic words ("quy", "chế", "là")
+    # cannot outrank the section that actually contains the distinctive term (e.g. "poka-yoke").
+    total = max(len(candidates), 1)
+    weights = {t: math.log(1 + total / max(1, sum(1 for _, low, _ in candidates if t in low))) for t in terms}
+    scored_sections: list[tuple[float, str, str]] = []
+    for fname, low, clean in candidates:
+        score = sum(weights[t] for t in terms if t in low)
+        if score > 0:
+            scored_sections.append((score, fname, clean))
 
     if not scored_sections:
         return (
@@ -538,23 +556,54 @@ def _query_authorized_summary(intent: str, auth: AuthContext, scope: str, questi
     return "Không có dữ liệu phù hợp.", []
 
 
+_STATUS_CODE_RE = re.compile(r"\b[A-Z][A-Z_]{3,}\b")
 _NUMBER_RE = re.compile(r"\d[\d.,]*\d|\d")
 
 
 def _numbers_grounded_in_context(generated: str, context: str) -> bool:
     """Reject LLM text that states a figure the authorized context never contained (small-model hallucination guard)."""
     known = {n.rstrip(".,") for n in _NUMBER_RE.findall(context)}
-    for number in _NUMBER_RE.findall(generated):
-        number = number.rstrip(".,")
-        if number in known or (len(number) == 1 and number in "12345"):
-            continue
-        return False
-    return True
+    # Ordered-list markers ("1. ...") are formatting, not claims; every other figure must come from the context.
+    body = re.sub(r"(?m)^\s*\d+[.)]\s+", "", generated)
+    for number in _NUMBER_RE.findall(body):
+        if number.rstrip(".,") not in known:
+            return False
+    # Status codes (APPROVED, ORPHANED, ...) must also come from the context, not from the model's imagination.
+    known_codes = set(_STATUS_CODE_RE.findall(context))
+    return all(code in known_codes for code in _STATUS_CODE_RE.findall(generated))
 
 
-def _maybe_polish_with_ollama(question: str, context: str) -> str:
-    """Optionally polish the authorized, redacted context with local Ollama without exposing secrets."""
-    if not (CHATBOT_USE_OLLAMA and OLLAMA_BASE_URL):
+_REFUSAL_MARKERS = (
+    "không phải là một thuật ngữ",
+    "không có thông tin",
+    "không tìm thấy",
+    "không thể trả lời",
+    "không rõ",
+    "xin lỗi",
+    "tôi không biết",
+)
+
+
+def _contradicts_context_with_refusal(generated: str, context: str) -> bool:
+    """A small model sometimes denies facts that the authorized context clearly states; detect that pattern."""
+    gen, ctx = generated.lower(), context.lower()
+    return any(marker in gen and marker not in ctx for marker in _REFUSAL_MARKERS)
+
+
+_VI_ONLY_CHARS = frozenset("ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ")
+
+
+def _is_vietnamese(text: str) -> bool:
+    """Small multilingual models sometimes drift into another language (seen: Indonesian); require Vietnamese letters."""
+    return any(ch in _VI_ONLY_CHARS for ch in text.lower())
+
+
+def _maybe_polish_with_ollama(question: str, context: str, *, skip: bool = False) -> str:
+    """Optionally polish the authorized, redacted context with local Ollama without exposing secrets.
+
+    `skip=True` keeps authoritative text (policy excerpts) verbatim: rewriting it adds risk and no facts.
+    """
+    if skip or not (CHATBOT_USE_OLLAMA and OLLAMA_BASE_URL):
         return context
     prompt = (
         "Bạn là trợ lý nội bộ ITAsset DX-OS. Chỉ trả lời ngắn gọn (tối đa 5 câu) bằng tiếng Việt dựa trên ngữ cảnh sau. "
@@ -576,10 +625,15 @@ def _maybe_polish_with_ollama(question: str, context: str) -> str:
         )
         if resp.is_success:
             generated = (resp.json().get("response") or "").strip()
-            if generated and _numbers_grounded_in_context(generated, context):
+            if (
+                generated
+                and _numbers_grounded_in_context(generated, context)
+                and not _contradicts_context_with_refusal(generated, context)
+                and (_is_vietnamese(generated) or not _is_vietnamese(context))
+            ):
                 return generated
             if generated:
-                logger.warning("Ollama answer rejected: it contains figures absent from the authorized context")
+                logger.warning("Ollama answer rejected: invented figures or a refusal contradicting the authorized context")
     except Exception as exc:
         logger.warning("Ollama polish failed, using deterministic answer: %s", exc)
     return context
@@ -1521,7 +1575,7 @@ def ask_chatbot(
         except Exception:
             raw_answer, sources = _search_policies(question)
 
-    polished = _maybe_polish_with_ollama(question, raw_answer)
+    polished = _maybe_polish_with_ollama(question, raw_answer, skip=(intent == "POLICY_QA"))
     safe_answer, redactions = sanitize_output(polished)
     if groq_error_tag and groq_error_tag not in sources:
         sources = [*sources, groq_error_tag]
