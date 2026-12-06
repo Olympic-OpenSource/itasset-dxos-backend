@@ -31,3 +31,10 @@ def test_policy_search_prefers_distinctive_term_over_generic_words():
     text, sources = _search_policies("Quy chế poka-yoke là gì?")
     assert "Poka-yoke" in text or "poka-yoke" in text.lower()
     assert sources
+
+
+def test_language_guard_flags_non_vietnamese_text():
+    from app.chatbot import _is_vietnamese
+
+    assert _is_vietnamese("Tổng tiềm năng tiết kiệm là $14,198.34/tháng.")
+    assert not _is_vietnamese("Shadow IT adalah aplikasi yang dibuat tanpa izin resmi dari organisasi.")

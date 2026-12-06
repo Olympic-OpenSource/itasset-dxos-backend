@@ -587,6 +587,14 @@ def _contradicts_context_with_refusal(generated: str, context: str) -> bool:
     return any(marker in gen and marker not in ctx for marker in _REFUSAL_MARKERS)
 
 
+_VI_ONLY_CHARS = frozenset("ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ")
+
+
+def _is_vietnamese(text: str) -> bool:
+    """Small multilingual models sometimes drift into another language (seen: Indonesian); require Vietnamese letters."""
+    return any(ch in _VI_ONLY_CHARS for ch in text.lower())
+
+
 def _maybe_polish_with_ollama(question: str, context: str, *, skip: bool = False) -> str:
     """Optionally polish the authorized, redacted context with local Ollama without exposing secrets.
 
@@ -618,6 +626,7 @@ def _maybe_polish_with_ollama(question: str, context: str, *, skip: bool = False
                 generated
                 and _numbers_grounded_in_context(generated, context)
                 and not _contradicts_context_with_refusal(generated, context)
+                and (_is_vietnamese(generated) or not _is_vietnamese(context))
             ):
                 return generated
             if generated:
