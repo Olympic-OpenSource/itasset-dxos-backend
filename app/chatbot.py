@@ -28,6 +28,10 @@ POLICIES_DIR = Path(__file__).resolve().parent.parent / "data" / "policies"
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "").strip().rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
 CHATBOT_USE_OLLAMA = os.getenv("CHATBOT_USE_OLLAMA", "false").lower() == "true"
+# Small CPU-only models need a roomier deadline than the old hard-coded 10 s (cold load + generation).
+OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "45"))
+OLLAMA_MAX_CONTEXT_CHARS = int(os.getenv("OLLAMA_MAX_CONTEXT_CHARS", "2500"))
+OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "220"))
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").strip().rstrip("/")
@@ -534,27 +538,50 @@ def _query_authorized_summary(intent: str, auth: AuthContext, scope: str, questi
     return "Không có dữ liệu phù hợp.", []
 
 
+_NUMBER_RE = re.compile(r"\d[\d.,]*\d|\d")
+
+
+def _numbers_grounded_in_context(generated: str, context: str) -> bool:
+    """Reject LLM text that states a figure the authorized context never contained (small-model hallucination guard)."""
+    known = {n.rstrip(".,") for n in _NUMBER_RE.findall(context)}
+    for number in _NUMBER_RE.findall(generated):
+        number = number.rstrip(".,")
+        if number in known or (len(number) == 1 and number in "12345"):
+            continue
+        return False
+    return True
+
+
 def _maybe_polish_with_ollama(question: str, context: str) -> str:
     """Optionally polish the authorized, redacted context with local Ollama without exposing secrets."""
     if not (CHATBOT_USE_OLLAMA and OLLAMA_BASE_URL):
         return context
     prompt = (
-        "Bạn là trợ lý nội bộ ITAsset DX-OS. Chỉ trả lời ngắn gọn bằng tiếng Việt dựa trên ngữ cảnh sau. "
+        "Bạn là trợ lý nội bộ ITAsset DX-OS. Chỉ trả lời ngắn gọn (tối đa 5 câu) bằng tiếng Việt dựa trên ngữ cảnh sau. "
+        "Giữ nguyên mọi con số, mã tài sản và mã trạng thái tiếng Anh (APPROVED, PROVISIONED, REVOKED, ORPHANED...) trong ngữ cảnh. "
         "Tuyệt đối không bịa đặt, không đưa thông tin cá nhân, không đưa URL/link repository.\n\n"
-        f"Ngữ cảnh:\n{context}\n\nCâu hỏi: {question}\nTrả lời:"
+        f"Ngữ cảnh:\n{context[:OLLAMA_MAX_CONTEXT_CHARS]}\n\nCâu hỏi: {question}\nTrả lời:"
     )
     try:
         resp = httpx.post(
             f"{OLLAMA_BASE_URL}/api/generate",
-            json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False},
-            timeout=10.0,
+            json={
+                "model": OLLAMA_MODEL,
+                "prompt": prompt,
+                "stream": False,
+                "keep_alive": "30m",
+                "options": {"temperature": 0.2, "num_predict": OLLAMA_NUM_PREDICT},
+            },
+            timeout=OLLAMA_TIMEOUT_SECONDS,
         )
         if resp.is_success:
             generated = (resp.json().get("response") or "").strip()
-            if generated:
+            if generated and _numbers_grounded_in_context(generated, context):
                 return generated
-    except Exception:
-        pass
+            if generated:
+                logger.warning("Ollama answer rejected: it contains figures absent from the authorized context")
+    except Exception as exc:
+        logger.warning("Ollama polish failed, using deterministic answer: %s", exc)
     return context
 
 
