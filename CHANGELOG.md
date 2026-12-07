@@ -4,6 +4,16 @@
 
 Tất cả các thay đổi đáng chú ý của kho lưu trữ **`itasset-dxos-backend`** (Lớp 3 — Domain API, Plugins & Dữ liệu mở trong hệ sinh thái **ITAsset & FinOps DX-OS — OLP PMNM 2026**) được ghi nhận theo chuẩn [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) và [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-07
+
+### Added & Fixed
+- **Bộ lọc tài sản cá nhân (`?mine=true`):** Bổ sung tham số tùy chọn `mine: bool = False` cho `GET /api/v1/assets` giúp vai trò `Lead`, `IT_Admin`, `FinOps` lọc nhanh tài sản gán trực tiếp cho bản thân (`assigned_to == current_user.user_id`), giữ nguyên 100% tương thích ngược `v1.0.0` và chính sách RLS của `Staff`.
+- **Plugin Hóa đơn FinOps QĐ 1450/QĐ-TCT & Poka-yoke (`plugins/invoice_compliance/`):**
+  - Rào chắn Poka-yoke (HTTP 422): kiểm tra MST (10/13 số), thuế suất GTGT (`10%/8%/5%/0%/KCT`), chặn tài sản `ORPHANED`, Shadow IT chưa gán chủ và đơn `PENDING` chưa duyệt.
+  - Xuất XML chuẩn QĐ 1450/QĐ-TCT (`POST /api/v1/invoices/export-xml`) kèm đọc số tiền bằng chữ tiếng Việt và Audit Trail SHA-256 (`INVOICE_QD1450_GENERATED`).
+  - Xuất PDF tiếng Việt Unicode (`ReportLab` + `fonts-dejavu-core`) đẩy lên MinIO bucket `invoices` và ký Presigned URL theo `MINIO_PUBLIC_ENDPOINT` (`localhost:9000` ở local) để trình duyệt mở/tải trực tiếp.
+- **Tài liệu & Kiểm thử:** Bổ sung `THIRD_PARTY_LICENSES.md`, `tests/test_assets_mine_filter.py` và `tests/test_invoice_compliance.py` (`79/79` pytest PASS).
+
 ## [1.0.0] - 2026-12-06
 
 ### Added & Changed

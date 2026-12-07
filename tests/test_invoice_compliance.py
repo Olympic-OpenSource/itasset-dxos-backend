@@ -306,6 +306,7 @@ def test_generate_pdf_uploads_to_minio_and_produces_valid_pdf_header(monkeypatch
 
     fake_minio = FakeMinio()
     monkeypatch.setattr("plugins.invoice_compliance.pdf_exporter.get_minio_client", lambda: fake_minio)
+    monkeypatch.setattr("plugins.invoice_compliance.pdf_exporter.get_minio_presign_client", lambda: fake_minio)
 
     with _override_auth(ctx), patch("plugins.invoice_compliance.router.psycopg.connect", return_value=conn):
         resp = client.post("/api/v1/invoices/generate-pdf", json=_valid_payload())

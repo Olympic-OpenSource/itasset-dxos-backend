@@ -382,6 +382,28 @@ def get_minio_client() -> Minio:
     return Minio(endpoint, access_key=access_key, secret_key=secret_key, secure=secure)
 
 
+def get_minio_presign_client() -> Minio:
+    """Create an offline SigV4 signing client bound to the browser-reachable MinIO host."""
+    internal_endpoint = os.getenv("MINIO_ENDPOINT", "minio:9000").replace("http://", "").replace("https://", "")
+    default_public = "localhost:9000" if internal_endpoint.startswith("minio:") else internal_endpoint
+    public_endpoint = (
+        os.getenv("MINIO_PUBLIC_ENDPOINT", default_public)
+        .replace("http://", "")
+        .replace("https://", "")
+    )
+    access_key = os.getenv("MINIO_ROOT_USER", "minioadmin")
+    secret_key = os.getenv("MINIO_ROOT_PASSWORD", "changeme_minio_root_password")
+    secure = os.getenv("MINIO_PUBLIC_SECURE", os.getenv("MINIO_SECURE", "false")).strip().lower() == "true"
+    region = os.getenv("MINIO_REGION", "us-east-1")
+    return Minio(
+        public_endpoint,
+        access_key=access_key,
+        secret_key=secret_key,
+        secure=secure,
+        region=region,
+    )
+
+
 def upload_invoice_pdf_to_minio(
     invoice: InvoiceSummaryData,
     pdf_bytes: bytes,
@@ -402,7 +424,8 @@ def upload_invoice_pdf_to_minio(
         length=len(pdf_bytes),
         content_type="application/pdf",
     )
-    download_url = client.presigned_get_object(
+    signer = minio_client or get_minio_presign_client()
+    download_url = signer.presigned_get_object(
         INVOICE_BUCKET,
         object_name,
         expires=timedelta(hours=expires_hours),
