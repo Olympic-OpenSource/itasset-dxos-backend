@@ -27,6 +27,7 @@ Tài liệu liệt kê thư viện Python, container image, mô hình AI và d�
 | `minio` | `7.2.15` | Apache Software License | https://github.com/minio/minio-py | Client S3 API nạp quy chế vào MinIO (scripts/ingest_policies.py) |
 | `psycopg` | `3.2.3` | LGPL-3.0-or-later (GNU LGPLv3) | https://psycopg.org/psycopg3/ | Driver PostgreSQL (kèm `psycopg-binary`) (Backend Core, finops-ai) |
 | `pydantic` | `2.10.3` | MIT License | https://github.com/pydantic/pydantic | Kiểm định schema Request/Response và Poka-yoke (Backend Core và 3 Plugin) |
+| `PyJWT` | `2.10.1` | MIT License | https://github.com/jpadilla/pyjwt | Ký JWT HS256 cho Metabase Signed Embedding (`GET /api/v1/analytics/embedded-url`, Backend Core) |
 | `qdrant-client` | `1.13.3` | Apache Software License | https://github.com/qdrant/qdrant-client | Client Vector DB Qdrant (finops-ai, scripts/ingest_policies.py) |
 | `uvicorn` | `0.32.1` | BSD License | https://www.uvicorn.org/ | ASGI server (Backend Core và 3 Plugin) |
 
