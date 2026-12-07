@@ -22,6 +22,7 @@ from app.chatbot import finops_chat_router, router as chatbot_router
 from app.finops_csv import build_finops_csv, export_filename
 from app.pricing import load_sandbox_quote
 from app.ttl import annotate_asset_ttl, spec_cpu_and_memory
+from plugins.invoice_compliance.router import router as invoice_router
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -44,6 +45,7 @@ app = FastAPI(
 )
 app.include_router(chatbot_router)
 app.include_router(finops_chat_router)
+app.include_router(invoice_router)
 
 
 # ---------------------------------------------------------------------------
