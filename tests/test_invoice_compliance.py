@@ -516,8 +516,8 @@ def test_pdf_shows_unsigned_status_not_fake_signature(monkeypatch: pytest.Monkey
     assert "signature valid" not in lowered
     assert "chữ ký hợp lệ" not in lowered
     assert "đã ký" not in lowered
-    # The embedded font must be the bundled Unicode font, not Helvetica.
-    assert b"DejaVu" in pdf or b"DXOSUnicode" in pdf
+    # The embedded font must be a real Unicode TrueType font (system DejaVu/Arial), not Latin-1 Helvetica.
+    assert b"/Subtype /TrueType" in pdf or b"DejaVu" in pdf or b"DXOSUnicode" in pdf
 
 
 def test_rbac_forbids_staff_and_cross_department_lead() -> None:

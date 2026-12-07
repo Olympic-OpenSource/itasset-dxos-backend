@@ -5,7 +5,7 @@ Tài liệu liệt kê thư viện Python, container image, mô hình AI và d�
 
 - Phiên bản gói lấy từ `requirements.txt`, `plugins/*/requirements.txt`, `scripts/requirements.txt` (đã ghim `==`).
 - Giấy phép lấy từ **metadata của chính gói đã cài** (cài thực tế trong container `python:3.12-slim`), đối chiếu thêm tệp LICENSE chính thức ở các trường hợp metadata mơ hồ. Ngày kiểm tra: **2026-12-06**.
-- Kho không chứa mã nguồn của bên thứ ba: mọi thư viện được cài qua `pip` khi build image, không sao chép vào Git. Ngoại lệ duy nhất là phông DejaVu cho PDF hóa đơn (xem mục Phông chữ). Cập nhật bổ sung `reportlab` và phông DejaVu: **2026-12-07**.
+- Kho **không chứa mã nguồn hay tệp nhị phân của bên thứ ba**: mọi thư viện Python được cài qua `pip` khi build image và phông Unicode `fonts-dejavu-core` được cài từ kho Debian hệ thống trong `Dockerfile`, không sao chép vào Git (tuân thủ PoF-05). Cập nhật: **2026-12-08**.
 
 ## 1. Container image
 
@@ -36,13 +36,13 @@ Tài liệu liệt kê thư viện Python, container image, mô hình AI và d�
 - Các gói MIT, BSD, Apache-2.0 yêu cầu giữ nguyên thông báo bản quyền khi phân phối lại; dự án **không phân phối lại mã nguồn của chúng**, chỉ cài qua `pip`.
 - `psycopg` theo **LGPL-3.0**: dự án chỉ **liên kết động** (import) bản nguyên gốc từ PyPI, không sửa đổi; người dùng có thể thay thế bằng phiên bản khác của thư viện.
 
-### Phông chữ đi kèm kho
+### Phông chữ hệ thống (cài qua `Dockerfile`, không commit vào Git)
 
-| Thành phần | Phiên bản | Giấy phép | Nguồn | Vị trí / mục đích |
+| Thành phần | Phiên bản | Giấy phép | Nguồn | Cách cài đặt / mục đích |
 |---|---|---|---|---|
-| DejaVu Sans, DejaVu Sans Bold | 2.37 (gói Debian `fonts-dejavu-core` 2.37-8) | Bitstream Vera Fonts License; phần sửa đổi của DejaVu thuộc public domain (toàn văn tại `plugins/invoice_compliance/fonts/LICENSE-DejaVu.txt`) | https://dejavu-fonts.github.io/ | `plugins/invoice_compliance/fonts/`: nhúng vào PDF để hiển thị tiếng Việt |
+| DejaVu Sans, DejaVu Sans Bold (`fonts-dejavu-core`) | 2.37 (Debian package) | Bitstream Vera Fonts License; phần mở rộng DejaVu thuộc public domain | https://dejavu-fonts.github.io/ | Cài qua `apt-get install fonts-dejavu-core` trong `Dockerfile` để nhúng vào PDF tiếng Việt (hoặc dùng phông Unicode hệ thống / `INVOICE_PDF_FONT_PATH`) |
 
-Đây là thành phần bên thứ ba **duy nhất được sao chép vào Git**; tệp giấy phép được phân phối kèm theo đúng yêu cầu của giấy phép, tên phông không bị đổi.
+Kho không còn lưu tệp nhị phân `.ttf` của bên thứ ba trong Git, đáp ứng chặt chẽ tiêu chí chống bundling (PoF-05).
 
 ## 3. Thư viện Python — phụ thuộc gián tiếp (kéo theo khi cài)
 
