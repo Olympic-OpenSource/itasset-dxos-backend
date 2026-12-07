@@ -21,9 +21,9 @@ from plugins.invoice_compliance.schemas import InvoiceSummaryData
 INVOICE_BUCKET = "invoices"
 _REGISTERED_FONTS: tuple[str, str, str] | None = None
 
-# DejaVu Sans ships inside the plugin (Bitstream Vera license, see fonts/LICENSE-DejaVu.txt) so
-# Vietnamese diacritics render the same on every host. INVOICE_PDF_FONT_PATH /
-# INVOICE_PDF_FONT_BOLD_PATH override it (e.g. Roboto) without touching code.
+# System Unicode fonts (fonts-dejavu-core in Linux/Docker or Windows Arial) are preferred
+# to comply with PoF-05 (no third-party font binaries bundled in Git).
+# INVOICE_PDF_FONT_PATH / INVOICE_PDF_FONT_BOLD_PATH override discovery without code changes.
 _BUNDLED_FONT_DIR = Path(__file__).resolve().parent / "fonts"
 
 
@@ -37,12 +37,25 @@ def _font_candidates() -> list[tuple[Path, Path]]:
     if env_regular:
         env_bold = os.getenv("INVOICE_PDF_FONT_BOLD_PATH", "").strip() or env_regular
         candidates.append((Path(env_regular), Path(env_bold)))
-    candidates.append((_BUNDLED_FONT_DIR / "DejaVuSans.ttf", _BUNDLED_FONT_DIR / "DejaVuSans-Bold.ttf"))
-    candidates.append(
-        (
-            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-        )
+    candidates.extend(
+        [
+            (
+                Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            ),
+            (
+                Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+                Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+            ),
+            (
+                Path("C:/Windows/Fonts/arial.ttf"),
+                Path("C:/Windows/Fonts/arialbd.ttf"),
+            ),
+            (
+                _BUNDLED_FONT_DIR / "DejaVuSans.ttf",
+                _BUNDLED_FONT_DIR / "DejaVuSans-Bold.ttf",
+            ),
+        ]
     )
     return candidates
 
@@ -67,8 +80,8 @@ def _register_unicode_fonts() -> tuple[str, str, str]:
         return _REGISTERED_FONTS
 
     raise InvoiceFontUnavailableError(
-        "Không tìm thấy font Unicode để xuất PDF tiếng Việt. Đặt INVOICE_PDF_FONT_PATH tới tệp .ttf "
-        "(VD: DejaVuSans.ttf) hoặc khôi phục plugins/invoice_compliance/fonts/."
+        "Không tìm thấy font Unicode để xuất PDF tiếng Việt. Cài đặt gói fonts-dejavu-core "
+        "hoặc đặt biến môi trường INVOICE_PDF_FONT_PATH tới tệp .ttf hợp lệ."
     )
 
 

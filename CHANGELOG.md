@@ -4,6 +4,18 @@
 
 Tất cả các thay đổi đáng chú ý của kho lưu trữ **`itasset-dxos-backend`** (Lớp 3 — Domain API, Plugins & Dữ liệu mở trong hệ sinh thái **ITAsset & FinOps DX-OS — OLP PMNM 2026**) được ghi nhận theo chuẩn [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) và [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-08
+
+### Added & Changed
+- **Metabase Signed Embedding (`app/routers/analytics_embed.py`):** Bổ sung endpoint `GET /api/v1/analytics/embedded-url` ký JWT HS256 (`exp = 600s`) bằng `METABASE_EMBEDDING_SECRET`, khóa phạm vi phòng ban cho vai trò `Lead` và chặn `Staff` (`403`), kèm `tests/test_analytics_embed.py` và hướng dẫn `docs/METABASE_SIGNED_EMBEDDING_SETUP.md`.
+- **Bộ lọc tài sản cá nhân (`?mine=true`):** Bổ sung tham số tùy chọn `mine: bool = False` cho `GET /api/v1/assets` giúp `Lead`, `IT_Admin`, `FinOps` lọc nhanh tài sản gán trực tiếp cho bản thân (`assigned_to == current_user.user_id`), giữ nguyên 100% tương thích ngược `v1.0.0` và RLS của `Staff`.
+- **Plugin Hóa đơn FinOps QĐ 1450/QĐ-TCT & Poka-yoke (`plugins/invoice_compliance/`):**
+  - Rào chắn Poka-yoke (HTTP 422): kiểm tra MST 10/13 số, thuế suất (`10%/8%/5%/0%/KCT`), chặn tài sản `ORPHANED`, Shadow IT chưa gán chủ và đơn `PENDING` chưa duyệt.
+  - Xuất XML chuẩn QĐ 1450/QĐ-TCT (`POST /api/v1/invoices/export-xml`) kèm đọc số tiền bằng chữ tiếng Việt và hash nội dung SHA-256 tất định.
+  - Xuất PDF tiếng Việt Unicode (`ReportLab` + `fonts-dejavu-core` hệ thống tuân thủ PoF-05), đẩy MinIO bucket `invoices` và ký Presigned URL 2h theo `MINIO_PUBLIC_ENDPOINT`.
+  - Ghi rõ trạng thái trung thực `signature_status = "UNSIGNED"` (`CHƯA KÝ SỐ`) và hiển thị `"Ban Quản trị FinOps / Toàn hệ thống"` cho bảng kê tổng toàn hệ thống.
+- **Tuân thủ Mã nguồn mở & Kiểm thử:** Bổ sung `THIRD_PARTY_LICENSES.md` (`PyJWT`, `reportlab`, `minio`), gỡ 2 tệp font nhị phân `.ttf` khỏi Git chuyển sang `fonts-dejavu-core` trong `Dockerfile`, mở rộng `tests/test_assets_mine_filter.py` và `tests/test_invoice_compliance.py`.
+
 ## [1.0.0] - 2026-12-06
 
 ### Added & Changed

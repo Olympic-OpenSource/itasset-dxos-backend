@@ -165,7 +165,7 @@ def _prepare_invoice_summary(
 
     dept_code = "ALL"
     dept_name = "Toàn hệ thống ITAsset DX-OS"
-    lead_name = "Chưa phân công"
+    lead_name = "Ban Quản trị FinOps / Toàn hệ thống" if not scoped_dept_id else "Chưa phân công"
 
     with psycopg.connect(get_pg_dsn(), autocommit=False, row_factory=dict_row) as conn:
         with conn.cursor() as cur:

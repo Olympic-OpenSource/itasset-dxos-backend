@@ -68,6 +68,9 @@ jobs:
             echo "Skipping audit_nv18_csv.py: not found."
           fi
 
+      - name: Install system Unicode font for PDF export tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+
       - name: Run pytest
         run: |
           if [ -d tests ]; then
