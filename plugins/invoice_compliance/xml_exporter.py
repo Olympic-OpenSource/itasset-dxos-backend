@@ -160,7 +160,8 @@ def build_qd1450_xml(invoice: InvoiceSummaryData) -> str:
     # 3. TTKhac (Audit Trail & DX-OS metadata)
     tt_khac = ET.SubElement(dl_hdon, "TTKhac")
     extra_fields = [
-        ("AuditTrailSHA256", invoice.audit_hash),
+        ("InvoiceContentSHA256", invoice.audit_hash),
+        ("SignatureStatus", invoice.signature_status),
         ("MaTraCuu", invoice.lookup_code),
         ("KyTinhCuoc", invoice.billing_period_label),
         ("MaPhongBan", invoice.department_code),

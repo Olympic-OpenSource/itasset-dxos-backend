@@ -5,7 +5,7 @@ Tài liệu liệt kê thư viện Python, container image, mô hình AI và d�
 
 - Phiên bản gói lấy từ `requirements.txt`, `plugins/*/requirements.txt`, `scripts/requirements.txt` (đã ghim `==`).
 - Giấy phép lấy từ **metadata của chính gói đã cài** (cài thực tế trong container `python:3.12-slim`), đối chiếu thêm tệp LICENSE chính thức ở các trường hợp metadata mơ hồ. Ngày kiểm tra: **2026-12-06**.
-- Kho không chứa mã nguồn của bên thứ ba: mọi thư viện được cài qua `pip` khi build image, không sao chép vào Git.
+- Kho không chứa mã nguồn của bên thứ ba: mọi thư viện được cài qua `pip` khi build image, không sao chép vào Git. Ngoại lệ duy nhất là phông DejaVu cho PDF hóa đơn (xem mục Phông chữ). Cập nhật bổ sung `reportlab` và phông DejaVu: **2026-12-07**.
 
 ## 1. Container image
 
@@ -24,16 +24,25 @@ Tài liệu liệt kê thư viện Python, container image, mô hình AI và d�
 | `fastapi` | `0.115.6` | MIT License | https://github.com/fastapi/fastapi | Khung REST API (Backend Core, iam-lifecycle, infra-provisioner, finops-ai) |
 | `fastembed` | `0.6.0` | Apache-2.0 (đã đối chiếu tệp LICENSE của kho `qdrant/fastembed`; metadata gói 0.6.0 trên PyPI ghi nhầm "Other/Proprietary") | https://github.com/qdrant/fastembed | Sinh embedding cục bộ cho RAG quy chế (finops-ai, scripts/ingest_policies.py) |
 | `httpx` | `0.28.1` | BSD License | https://github.com/encode/httpx | HTTP client (Keycloak Admin API, n8n, Ollama, Groq tùy chọn) (Backend Core và 3 Plugin) |
-| `minio` | `7.2.15` | Apache Software License | https://github.com/minio/minio-py | Client S3 API nạp quy chế vào MinIO (scripts/ingest_policies.py) |
+| `minio` | `7.2.15` | Apache Software License | https://github.com/minio/minio-py | Client S3 API: nạp quy chế vào MinIO (scripts/ingest_policies.py); lưu PDF hóa đơn vào bucket `invoices` và ký presigned URL 2 giờ (plugins/invoice_compliance) |
 | `psycopg` | `3.2.3` | LGPL-3.0-or-later (GNU LGPLv3) | https://psycopg.org/psycopg3/ | Driver PostgreSQL (kèm `psycopg-binary`) (Backend Core, finops-ai) |
 | `pydantic` | `2.10.3` | MIT License | https://github.com/pydantic/pydantic | Kiểm định schema Request/Response và Poka-yoke (Backend Core và 3 Plugin) |
 | `PyJWT` | `2.10.1` | MIT License | https://github.com/jpadilla/pyjwt | Ký JWT HS256 cho Metabase Signed Embedding (`GET /api/v1/analytics/embedded-url`, Backend Core) |
+| `reportlab` | `4.5.1` | BSD License (metadata: "BSD license (see license.txt for details), Copyright (c) 2000-2025, ReportLab Inc.") | https://www.reportlab.com/ | Dựng PDF bảng kê hóa đơn FinOps (plugins/invoice_compliance) |
 | `qdrant-client` | `1.13.3` | Apache Software License | https://github.com/qdrant/qdrant-client | Client Vector DB Qdrant (finops-ai, scripts/ingest_policies.py) |
 | `uvicorn` | `0.32.1` | BSD License | https://www.uvicorn.org/ | ASGI server (Backend Core và 3 Plugin) |
 
 **Yêu cầu ghi công / thông báo:**
 - Các gói MIT, BSD, Apache-2.0 yêu cầu giữ nguyên thông báo bản quyền khi phân phối lại; dự án **không phân phối lại mã nguồn của chúng**, chỉ cài qua `pip`.
 - `psycopg` theo **LGPL-3.0**: dự án chỉ **liên kết động** (import) bản nguyên gốc từ PyPI, không sửa đổi; người dùng có thể thay thế bằng phiên bản khác của thư viện.
+
+### Phông chữ đi kèm kho
+
+| Thành phần | Phiên bản | Giấy phép | Nguồn | Vị trí / mục đích |
+|---|---|---|---|---|
+| DejaVu Sans, DejaVu Sans Bold | 2.37 (gói Debian `fonts-dejavu-core` 2.37-8) | Bitstream Vera Fonts License; phần sửa đổi của DejaVu thuộc public domain (toàn văn tại `plugins/invoice_compliance/fonts/LICENSE-DejaVu.txt`) | https://dejavu-fonts.github.io/ | `plugins/invoice_compliance/fonts/`: nhúng vào PDF để hiển thị tiếng Việt |
+
+Đây là thành phần bên thứ ba **duy nhất được sao chép vào Git**; tệp giấy phép được phân phối kèm theo đúng yêu cầu của giấy phép, tên phông không bị đổi.
 
 ## 3. Thư viện Python — phụ thuộc gián tiếp (kéo theo khi cài)
 

@@ -188,7 +188,30 @@ curl -fsS http://localhost:8003/health   # plugin-finops-ai (khi bật profile p
 curl -fsS http://localhost:6333/readyz   # qdrant (khi bật profile plugin-finops)
 ```
 
-### 4.5. Kiểm thử & kiểm định CI cục bộ
+### 4.5. Hóa đơn & Bảng kê FinOps (plugin `invoice_compliance`)
+
+Ba endpoint (vai trò FinOps, IT_Admin; Lead chỉ trong phòng ban của mình):
+
+| Endpoint | Kết quả |
+|---|---|
+| `POST /api/v1/invoices/validate` | Chạy Poka-yoke (MST, thuế suất, tài sản ORPHANED, đơn PENDING) và trả bản xem trước; vi phạm trả HTTP 422 `POKA_YOKE_FAILED` kèm danh sách lỗi. Không ghi DB. |
+| `POST /api/v1/invoices/export-xml` | Tệp XML theo cấu trúc QĐ 1450/QĐ-TCT; ghi `asset_audit_trail` sau khi tạo thành công. |
+| `POST /api/v1/invoices/generate-pdf` | PDF tiếng Việt (phông DejaVu đi kèm) lưu vào bucket MinIO `invoices`, trả presigned URL hết hạn sau 2 giờ; ghi audit sau khi upload thành công. |
+
+Biến môi trường cần đặt trong `.env` (không có giá trị mặc định cho thông tin đăng nhập):
+
+```bash
+MINIO_ENDPOINT=http://minio:9000            # địa chỉ nội bộ để upload
+MINIO_PUBLIC_ENDPOINT=https://files.example.com  # địa chỉ trình duyệt truy cập; URL tải được ký cho host này
+MINIO_ROOT_USER=...
+MINIO_ROOT_PASSWORD=...
+```
+
+Thiếu các biến này thì `generate-pdf` trả HTTP 503 "Kho lưu trữ hóa đơn chưa được cấu hình".
+
+> **Lưu ý pháp lý:** chứng từ do hệ thống sinh ra là **bảng kê nội bộ, chưa gắn chữ ký số** của tổ chức cung cấp dịch vụ chứng thực (CA) và chưa được gửi cơ quan thuế. Cấu trúc XML bám theo QĐ 1450/QĐ-TCT nhưng cần bộ phận kế toán/pháp chế đối chiếu trước khi dùng làm hóa đơn điện tử chính thức.
+
+### 4.6. Kiểm thử & kiểm định CI cục bộ
 
 Workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) gồm 3 job: `Secret Scan (Gitleaks)`, `Validate Backend & Open Data` và `Docker Build Smoke Check` (build cả `Dockerfile` chính và 3 plugin với Buildx cache `type=gha`, `push: false`).
 

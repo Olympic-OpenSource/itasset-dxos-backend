@@ -21,28 +21,30 @@ from plugins.invoice_compliance.schemas import InvoiceSummaryData
 INVOICE_BUCKET = "invoices"
 _REGISTERED_FONTS: tuple[str, str, str] | None = None
 
-_FONT_CANDIDATES = (
-    (
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
-    ),
-    (
-        "/usr/share/fonts/truetype/roboto/Roboto-Regular.ttf",
-        "/usr/share/fonts/truetype/roboto/Roboto-Bold.ttf",
-        "/usr/share/fonts/truetype/roboto/Roboto-Italic.ttf",
-    ),
-    (
-        "C:/Windows/Fonts/arial.ttf",
-        "C:/Windows/Fonts/arialbd.ttf",
-        "C:/Windows/Fonts/ariali.ttf",
-    ),
-    (
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/segoeuib.ttf",
-        "C:/Windows/Fonts/segoeuii.ttf",
-    ),
-)
+# DejaVu Sans ships inside the plugin (Bitstream Vera license, see fonts/LICENSE-DejaVu.txt) so
+# Vietnamese diacritics render the same on every host. INVOICE_PDF_FONT_PATH /
+# INVOICE_PDF_FONT_BOLD_PATH override it (e.g. Roboto) without touching code.
+_BUNDLED_FONT_DIR = Path(__file__).resolve().parent / "fonts"
+
+
+class InvoiceFontUnavailableError(RuntimeError):
+    """Raised when no Unicode TTF font is available; never fall back to a Latin-1 font."""
+
+
+def _font_candidates() -> list[tuple[Path, Path]]:
+    candidates: list[tuple[Path, Path]] = []
+    env_regular = os.getenv("INVOICE_PDF_FONT_PATH", "").strip()
+    if env_regular:
+        env_bold = os.getenv("INVOICE_PDF_FONT_BOLD_PATH", "").strip() or env_regular
+        candidates.append((Path(env_regular), Path(env_bold)))
+    candidates.append((_BUNDLED_FONT_DIR / "DejaVuSans.ttf", _BUNDLED_FONT_DIR / "DejaVuSans-Bold.ttf"))
+    candidates.append(
+        (
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        )
+    )
+    return candidates
 
 
 def _register_unicode_fonts() -> tuple[str, str, str]:
@@ -51,25 +53,23 @@ def _register_unicode_fonts() -> tuple[str, str, str]:
     if _REGISTERED_FONTS is not None:
         return _REGISTERED_FONTS
 
-    for reg_path, bold_path, italic_path in _FONT_CANDIDATES:
-        if Path(reg_path).is_file():
-            reg_name = "DXOSUnicode"
-            bold_name = "DXOSUnicode-Bold"
-            italic_name = "DXOSUnicode-Italic"
-            pdfmetrics.registerFont(TTFont(reg_name, reg_path))
-            if Path(bold_path).is_file():
-                pdfmetrics.registerFont(TTFont(bold_name, bold_path))
-            else:
-                bold_name = reg_name
-            if Path(italic_path).is_file():
-                pdfmetrics.registerFont(TTFont(italic_name, italic_path))
-            else:
-                italic_name = reg_name
-            _REGISTERED_FONTS = (reg_name, bold_name, italic_name)
-            return _REGISTERED_FONTS
+    for reg_path, bold_path in _font_candidates():
+        if not reg_path.is_file():
+            continue
+        reg_name, bold_name = "DXOSUnicode", "DXOSUnicode-Bold"
+        pdfmetrics.registerFont(TTFont(reg_name, str(reg_path)))
+        if bold_path.is_file() and bold_path != reg_path:
+            pdfmetrics.registerFont(TTFont(bold_name, str(bold_path)))
+        else:
+            bold_name = reg_name
+        # Italic is rendered with the regular face (a synthetic oblique would need another TTF).
+        _REGISTERED_FONTS = (reg_name, bold_name, reg_name)
+        return _REGISTERED_FONTS
 
-    _REGISTERED_FONTS = ("Helvetica", "Helvetica-Bold", "Helvetica-Oblique")
-    return _REGISTERED_FONTS
+    raise InvoiceFontUnavailableError(
+        "Không tìm thấy font Unicode để xuất PDF tiếng Việt. Đặt INVOICE_PDF_FONT_PATH tới tệp .ttf "
+        "(VD: DejaVuSans.ttf) hoặc khôi phục plugins/invoice_compliance/fonts/."
+    )
 
 
 def _fmt_vnd(value: float) -> str:
@@ -120,7 +120,7 @@ def render_invoice_pdf_bytes(invoice: InvoiceSummaryData) -> bytes:
     s_italic = ParagraphStyle("Italic", fontName=font_italic, fontSize=8, leading=11, textColor=colors.HexColor("#475569"))
     s_italic_center = ParagraphStyle("ItalicCenter", parent=s_italic, alignment=TA_CENTER)
     s_bold_center = ParagraphStyle("BoldCenter", parent=s_bold, alignment=TA_CENTER)
-    s_sig_valid = ParagraphStyle("SigValid", fontName=font_bold, fontSize=8.5, leading=12, textColor=colors.HexColor("#15803D"))
+    s_sig_unsigned = ParagraphStyle("SigUnsigned", fontName=font_bold, fontSize=8.5, leading=12, textColor=colors.HexColor("#B45309"))
     s_audit = ParagraphStyle("Audit", fontName=font_reg, fontSize=7.5, leading=11, textColor=colors.HexColor("#334155"))
 
     elements: list[Any] = []
@@ -312,9 +312,10 @@ def render_invoice_pdf_bytes(invoice: InvoiceSummaryData) -> bytes:
         [
             [
                 [
-                    Paragraph("✓ Signature Valid", s_sig_valid),
-                    Paragraph("Ký bởi: <b>HỆ THỐNG ITASSET &amp; FINOPS DX-OS</b>", s_audit),
-                    Paragraph(f"Ngày ký: {_esc(invoice.signed_at)}", s_audit),
+                    # No CA certificate is integrated: state that plainly instead of faking a signature.
+                    Paragraph("CHƯA KÝ SỐ", s_sig_unsigned),
+                    Paragraph("Bảng kê nội bộ, chưa gắn chữ ký số của tổ chức cung cấp dịch vụ chứng thực (CA).", s_audit),
+                    Paragraph(f"Thời điểm lập: {_esc(invoice.signed_at)}", s_audit),
                 ]
             ]
         ],
@@ -323,8 +324,8 @@ def render_invoice_pdf_bytes(invoice: InvoiceSummaryData) -> bytes:
     sig_box.setStyle(
         TableStyle(
             [
-                ("BOX", (0, 0), (-1, -1), 1.0, colors.HexColor("#16A34A")),
-                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F0FDF4")),
+                ("BOX", (0, 0), (-1, -1), 1.0, colors.HexColor("#94A3B8")),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
                 ("TOPPADDING", (0, 0), (-1, -1), 5),
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
                 ("LEFTPADDING", (0, 0), (-1, -1), 6),
@@ -333,8 +334,8 @@ def render_invoice_pdf_bytes(invoice: InvoiceSummaryData) -> bytes:
         )
     )
     sig_right = [
-        Paragraph("ĐƠN VỊ CẤP PHÁT (KÝ SỐ HỆ THỐNG)", s_bold_center),
-        Paragraph("(Chữ ký điện tử hợp lệ)", s_italic_center),
+        Paragraph("ĐƠN VỊ CẤP PHÁT", s_bold_center),
+        Paragraph("(Trạng thái chữ ký số)", s_italic_center),
         Spacer(1, 3 * mm),
         sig_box,
     ]
@@ -350,7 +351,7 @@ def render_invoice_pdf_bytes(invoice: InvoiceSummaryData) -> bytes:
                 [
                     Paragraph("<b>THÔNG TIN KIỂM TOÁN BẤT BIẾN (AUDIT TRAIL):</b>", s_sec),
                     Paragraph("• Chuẩn dữ liệu: QĐ 1450/QĐ-TCT (XML Schema v2.0.0)", s_audit),
-                    Paragraph(f"• SHA-256 Chain Hash: <b>{_esc(invoice.audit_hash)}</b>", s_audit),
+                    Paragraph(f"• SHA-256 dữ liệu hóa đơn: <b>{_esc(invoice.audit_hash)}</b>", s_audit),
                 ]
             ]
         ],
@@ -374,12 +375,49 @@ def render_invoice_pdf_bytes(invoice: InvoiceSummaryData) -> bytes:
     return buffer.getvalue()
 
 
+class InvoiceStorageNotConfiguredError(RuntimeError):
+    """Raised when MinIO connection settings are missing (no hard-coded credentials)."""
+
+
+def _strip_scheme(endpoint: str) -> tuple[str, bool]:
+    value = endpoint.strip().rstrip("/")
+    if value.startswith("https://"):
+        return value[len("https://") :], True
+    if value.startswith("http://"):
+        return value[len("http://") :], False
+    return value, os.getenv("MINIO_SECURE", "false").strip().lower() == "true"
+
+
+def _minio_settings() -> tuple[str, str, str, str]:
+    endpoint = os.getenv("MINIO_ENDPOINT", "").strip()
+    access_key = os.getenv("MINIO_ROOT_USER", "").strip()
+    secret_key = os.getenv("MINIO_ROOT_PASSWORD", "").strip()
+    region = os.getenv("MINIO_REGION", "us-east-1").strip() or "us-east-1"
+    if not endpoint or not access_key or not secret_key:
+        raise InvoiceStorageNotConfiguredError(
+            "MINIO_ENDPOINT, MINIO_ROOT_USER and MINIO_ROOT_PASSWORD must be set for invoice PDF storage"
+        )
+    return endpoint, access_key, secret_key, region
+
+
 def get_minio_client() -> Minio:
-    endpoint = os.getenv("MINIO_ENDPOINT", "minio:9000").replace("http://", "").replace("https://", "")
-    access_key = os.getenv("MINIO_ROOT_USER", "minioadmin")
-    secret_key = os.getenv("MINIO_ROOT_PASSWORD", "changeme_minio_root_password")
-    secure = os.getenv("MINIO_SECURE", "false").strip().lower() == "true"
-    return Minio(endpoint, access_key=access_key, secret_key=secret_key, secure=secure)
+    """Client for the in-cluster MinIO endpoint (bucket check + upload)."""
+    endpoint, access_key, secret_key, region = _minio_settings()
+    host, secure = _strip_scheme(endpoint)
+    return Minio(host, access_key=access_key, secret_key=secret_key, secure=secure, region=region)
+
+
+def get_minio_presign_client() -> Minio:
+    """Client used only to sign download URLs for the browser.
+
+    A presigned URL is bound to the host it was signed for, so it must be signed with the
+    public address (MINIO_PUBLIC_ENDPOINT), not rewritten afterwards. Signing is offline: the
+    region is fixed so no request is sent to the public endpoint.
+    """
+    endpoint, access_key, secret_key, region = _minio_settings()
+    public = os.getenv("MINIO_PUBLIC_ENDPOINT", "").strip() or endpoint
+    host, secure = _strip_scheme(public)
+    return Minio(host, access_key=access_key, secret_key=secret_key, secure=secure, region=region)
 
 
 def upload_invoice_pdf_to_minio(
@@ -387,13 +425,15 @@ def upload_invoice_pdf_to_minio(
     pdf_bytes: bytes,
     minio_client: Minio | None = None,
     expires_hours: int = 2,
+    presign_client: Minio | None = None,
 ) -> tuple[str, str]:
-    """Upload PDF BytesIO stream to MinIO bucket 'invoices' and return (object_name, presigned_url)."""
+    """Upload the PDF to bucket 'invoices' and return (object_name, presigned GET URL)."""
     client = minio_client or get_minio_client()
+    signer = presign_client or (minio_client if minio_client is not None else get_minio_presign_client())
     if not client.bucket_exists(INVOICE_BUCKET):
         client.make_bucket(INVOICE_BUCKET)
 
-    object_name = f"{invoice.billing_period}/{invoice.invoice_number}.pdf"
+    object_name = f"{invoice.billing_period}/{invoice.department_code}/{invoice.invoice_number}.pdf"
     stream = io.BytesIO(pdf_bytes)
     client.put_object(
         INVOICE_BUCKET,
@@ -402,7 +442,7 @@ def upload_invoice_pdf_to_minio(
         length=len(pdf_bytes),
         content_type="application/pdf",
     )
-    download_url = client.presigned_get_object(
+    download_url = signer.presigned_get_object(
         INVOICE_BUCKET,
         object_name,
         expires=timedelta(hours=expires_hours),
