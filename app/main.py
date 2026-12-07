@@ -236,10 +236,20 @@ def health() -> dict[str, Any]:
 @app.get("/api/v1/assets")
 def list_assets(
     status_filter: Optional[str] = Query(default=None, alias="status"),
+    mine: bool = Query(
+        default=False,
+        description="Chỉ lọc các tài sản được gán trực tiếp cho người dùng hiện tại",
+    ),
     limit: Optional[int] = Query(default=None, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
+    mine_user_uuid: Optional[str] = None
+    if mine:
+        mine_user_uuid = _as_uuid_or_none(auth.user_id)
+        if not mine_user_uuid:
+            return {"items": [], "count": 0}
+
     with psycopg.connect(get_pg_dsn(), row_factory=dict_row) as conn:
         with conn.cursor() as cur:
             apply_rls_context(cur, auth)
@@ -258,6 +268,9 @@ def list_assets(
             if auth.role == "Staff" and auth.user_id:
                 query += " AND (assigned_to = %s::UUID OR department_id = %s::UUID)"
                 params.extend([auth.user_id, auth.department_id])
+            if mine and mine_user_uuid:
+                query += " AND assigned_to = %s::UUID"
+                params.append(mine_user_uuid)
             if status_filter:
                 query += " AND status = %s"
                 params.append(status_filter.upper())
