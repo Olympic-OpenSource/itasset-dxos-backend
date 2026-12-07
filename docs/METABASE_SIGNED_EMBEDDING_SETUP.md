@@ -81,7 +81,10 @@ if the gateway starts returning 502 after the container is recreated).
   `Content-Security-Policy: … frame-ancestors *;` (observed on the running instance), i.e. any site
   may frame a URL it holds; the JWT signature and the 10-minute expiry are what protect the data.
   To restrict framing to the frontend, rewrite only that directive in the reverse proxy in front of
-  Metabase, keeping the rest of Metabase's CSP. Example for Caddy:
+  Metabase, keeping the rest of Metabase's CSP. **DX-OS implements this in APISIX**: route
+  `metabase-embed` in `itasset-dxos-core/apisix/apisix.yaml` proxies only the embed paths and
+  rewrites `frame-ancestors *` (see `itasset-dxos-core/docs/METABASE_EMBED_SECURITY.md`); set
+  `METABASE_PUBLIC_URL` to the gateway URL. For other reverse proxies, an example for Caddy:
 
   ```caddyfile
   bi.example.com {
