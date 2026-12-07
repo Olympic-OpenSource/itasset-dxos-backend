@@ -154,7 +154,9 @@ docker compose --profile plugin-finops up -d --build
 
 > [!IMPORTANT]
 > Khi chạy `docker compose up -d` riêng lẻ hoặc cùng `itasset-dxos-core/scripts/start-all.sh`, đảm bảo các giá trị `POSTGRES_APP_PASSWORD`, `KEYCLOAK_CLIENT_SECRET`, `KEYCLOAK_ADMIN_PASSWORD` và `INTERNAL_API_TOKEN` khớp với cấu hình của `itasset-dxos-core`.
-> Để bật trợ lý hội thoại bằng Groq LLM, điền `GROQ_API_KEY` trong `.env` (không commit `.env`). Nếu để trống, chatbot tự động chuyển sang chế độ trả lời cục bộ xác định.
+> Điền `GROQ_API_KEY` trong `.env` để ưu tiên Groq. Giữ khóa ở backend.
+> Để dùng Ollama khi Groq thiếu khóa hoặc gặp lỗi, chạy profile `plugin-finops`, tải model bằng `docker compose --profile plugin-finops exec ollama ollama pull qwen2.5:1.5b` và đặt `CHATBOT_USE_OLLAMA=true`. Chạy `docker compose up -d --no-deps itasset-backend` để nạp cấu hình.
+> Ollama phân loại câu hỏi có dấu hiệu liên quan đến CNTT mà bộ luật chưa nhận diện được và có thể diễn đạt lại câu trả lời đối với ý định đã xác định. Backend lọc dữ liệu theo quyền tài khoản và dùng câu trả lời theo luật khi mô hình không khả dụng. Khi chạy trên domain, để backend gọi `http://ollama:11434` qua mạng Docker nội bộ.
 
 Cấu hình Metabase, Keycloak và APISIX cho trang `/analytics` theo [hướng dẫn Signed Embedding](docs/METABASE_SIGNED_EMBEDDING_SETUP.md).
 
