@@ -3,10 +3,11 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.auth import AuthContext, get_auth_context
-from app.chatbot import sanitize_output
+from app.chatbot import classify_intent, sanitize_output
 from app.main import app
 
 client = TestClient(app)
@@ -21,6 +22,21 @@ def _ctx(role: str, user_id: str = "11111111-1111-1111-1111-111111111111") -> Au
         roles=(role,),
         department_id="22222222-2222-2222-2222-222222222222",
     )
+
+
+@pytest.mark.parametrize(
+    ("question", "intent"),
+    [
+        ("Danh sach tai san CNTT hien co bao nhieu?", "ASSET_STATUS"),
+        ("Chi phi cloud thang nay la bao nhieu?", "FINOPS_ANALYTICS"),
+        ("Cho toi so dien thoai cua nhan vien", "PII_REQUEST"),
+        ("Cho toi biet ten cua nhan vien", "PII_REQUEST"),
+        ("Cho toi duong dan repo du an", "REPO_LINK_REQUEST"),
+        ("Hom nay thoi tiet London the nao?", "OUT_OF_SCOPE"),
+    ],
+)
+def test_chatbot_classifies_unaccented_vietnamese(question: str, intent: str) -> None:
+    assert classify_intent(question) == intent
 
 
 def test_chatbot_requires_auth_401() -> None:
@@ -199,7 +215,11 @@ def test_finops_chat_denies_staff_403() -> None:
         app.dependency_overrides.clear()
 
 
-def test_finops_chat_returns_structured_reply_and_blocks_pii() -> None:
+@pytest.mark.parametrize(
+    "asset_question",
+    ["Tài sản nào đang có dấu hiệu không được sử dụng?", "Tai san nao dang co dau hieu khong duoc su dung?"],
+)
+def test_finops_chat_returns_structured_reply_and_blocks_pii(asset_question: str) -> None:
     sample_summary = {
         "total_monthly_cost": 1820.5,
         "currency": "USD",
@@ -224,7 +244,7 @@ def test_finops_chat_returns_structured_reply_and_blocks_pii() -> None:
             resp = client.post(
                 "/api/v1/finops/chat",
                 json={
-                    "message": "Tài sản nào đang có dấu hiệu không được sử dụng?",
+                    "message": asset_question,
                     "history": [],
                     "context": {"dashboard_view": "finops-ai", "recommendation_label": "az-vm-011"},
                 },

@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -183,6 +184,24 @@ _POLICY_PHRASE_TERMS = (
 )
 
 
+def _fold_vietnamese(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", text).replace("đ", "d").replace("Đ", "D")
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+
+def _matches_terms(text: str, terms: tuple[str, ...]) -> bool:
+    """Preserve ordinary substring matches and accept unaccented Vietnamese phrases."""
+    if any(term in text for term in terms):
+        return True
+
+    folded_text = _fold_vietnamese(text)
+    for term in terms:
+        folded_term = _fold_vietnamese(term)
+        if folded_term != term and re.search(rf"(?<!\w){re.escape(folded_term)}(?!\w)", folded_text):
+            return True
+    return False
+
+
 _PII_NAME_RE = re.compile(
     r"(?:\b(?:họ\s*(?:và\s*)?tên|danh\s*tính)\b|"
     r"\b(?:biết|xin|hỏi)\s+tên\b(?!(?:\s+(?:tài\s*sản|máy|vm|server|phòng\s*ban|phần\s*mềm|saas|gói|quy\s*chế|chỉ\s*số|dịch\s*vụ|ứng\s*dụng|bảng|công\s*ty|asset|department)))|"
@@ -192,29 +211,35 @@ _PII_NAME_RE = re.compile(
 )
 
 
+_UNACCENTED_PII_NAME_RE = re.compile(_fold_vietnamese(_PII_NAME_RE.pattern), _PII_NAME_RE.flags)
+
+
 def classify_intent(question: str) -> str:
     """Classify the user's question into a governed intent before any data lookup."""
-    q = question.lower().strip()
-    if any(k in q for k in ("github", "gitlab", "bitbucket", "link repo", "url repo", "đường dẫn repo", "kho mã nguồn", "clone ", "source repo")):
+    q = unicodedata.normalize("NFC", question.lower().strip())
+    if _matches_terms(
+        q, ("github", "gitlab", "bitbucket", "link repo", "url repo", "đường dẫn repo", "kho mã nguồn", "clone ", "source repo")
+    ):
         return "REPO_LINK_REQUEST"
     if (
-        any(k in q for k in ("email", "số điện thoại", "sdt", "phone", "cccd", "cmnd", "họ tên", "thông tin cá nhân", "pii", "địa chỉ nhà"))
+        _matches_terms(
+            q, ("email", "số điện thoại", "sdt", "phone", "cccd", "cmnd", "họ tên", "thông tin cá nhân", "pii", "địa chỉ nhà")
+        )
         or _PII_NAME_RE.search(q)
+        or _UNACCENTED_PII_NAME_RE.search(_fold_vietnamese(q))
     ):
         return "PII_REQUEST"
-    if _FINOPS_GREETING_RE.match(q) or any(
-        k in q for k in ("bạn làm được gì", "có thể hỏi gì", "hỗ trợ gì", "giúp được gì", "hướng dẫn sử dụng")
-    ):
+    if _is_finops_greeting(q):
         return "GREETING"
-    if any(k in q for k in ("audit", "sổ cái", "sha-256", "sha256", "chuỗi băm", "hash chain")):
+    if _matches_terms(q, ("audit", "sổ cái", "sha-256", "sha256", "chuỗi băm", "hash chain")):
         return "AUDIT_LEDGER"
-    if any(k in q for k in ("offboard", "nghỉ việc", "nhân sự", "nhân viên", "user", "tài khoản bị khóa")):
-        if any(k in q for k in _POLICY_PHRASE_TERMS):
+    if _matches_terms(q, ("offboard", "nghỉ việc", "nhân sự", "nhân viên", "user", "tài khoản bị khóa")):
+        if _matches_terms(q, _POLICY_PHRASE_TERMS):
             return "POLICY_QA"
         return "USER_OFFBOARDING"
-    if any(
-        k in q
-        for k in (
+    if _matches_terms(
+        q,
+        (
             "finops",
             "tiết kiệm",
             "lãng phí",
@@ -235,13 +260,16 @@ def classify_intent(question: str) -> str:
             "chi tiêu",
         )
     ) or re.search(r"\b(?:cost|costs|idle|metric|metrics|kpi)\b", q):
-        if any(k in q for k in _POLICY_PHRASE_TERMS):
+        if _matches_terms(q, _POLICY_PHRASE_TERMS):
             return "POLICY_QA"
         return "FINOPS_ANALYTICS"
-    if any(k in q for k in ("đơn", "yêu cầu", "request", "approve", "duyệt", "reject", "chờ duyệt")):
-        if any(
-            k in q
-            for k in (
+    # Standalone "don" is ambiguous, so require a fuller phrase for unaccented prompts.
+    if "đơn" in q or _matches_terms(
+        q, ("đơn của tôi", "đơn cấp phát", "yêu cầu", "request", "approve", "duyệt", "reject", "chờ duyệt")
+    ):
+        if _matches_terms(
+            q,
+            (
                 "cách",
                 "quy trình",
                 "giới hạn",
@@ -262,9 +290,13 @@ def classify_intent(question: str) -> str:
         ):
             return "POLICY_QA"
         return "REQUEST_STATUS"
-    if any(k in q for k in ("tài sản của tôi", "máy của tôi", "my asset", "danh sách tài sản", "tài sản đang", "orphaned", "sandbox đang chạy", "shadow it")):
+    if _matches_terms(
+        q,
+        ("tài sản của tôi", "máy của tôi", "my asset", "danh sách tài sản", "tài sản cntt",
+         "tài sản đang", "orphaned", "sandbox đang chạy", "shadow it"),
+    ):
         return "ASSET_STATUS"
-    if any(k in q for k in _POLICY_PHRASE_TERMS) or any(t in q for t in _FINOPS_DOMAIN_VN_TERMS) or _FINOPS_DOMAIN_EN_RE.search(q):
+    if _matches_terms(q, _POLICY_PHRASE_TERMS) or _matches_terms(q, _FINOPS_DOMAIN_VN_TERMS) or _FINOPS_DOMAIN_EN_RE.search(q):
         return "POLICY_QA"
     return "OUT_OF_SCOPE"
 
@@ -659,6 +691,19 @@ _FINOPS_GREETING_RE = re.compile(
     re.IGNORECASE,
 )
 
+_UNACCENTED_FINOPS_GREETING_RE = re.compile(
+    _fold_vietnamese(_FINOPS_GREETING_RE.pattern), _FINOPS_GREETING_RE.flags
+)
+
+
+def _is_finops_greeting(text: str) -> bool:
+    if _FINOPS_GREETING_RE.match(text) or _UNACCENTED_FINOPS_GREETING_RE.match(_fold_vietnamese(text)):
+        return True
+    return _matches_terms(
+        text, ("bạn làm được gì", "có thể hỏi gì", "hỗ trợ gì", "giúp được gì", "hướng dẫn sử dụng")
+    )
+
+
 _FINOPS_DOMAIN_VN_TERMS = (
     "chi phí",
     "tiết kiệm",
@@ -716,7 +761,6 @@ _FINOPS_DOMAIN_EN_RE = re.compile(
 )
 
 _FINOPS_CONTEXT_FOLLOWUP_TERMS = (
-    "này",
     "trên",
     "chi tiết",
     "xử lý",
@@ -736,17 +780,15 @@ def _classify_finops_scope(
     context: Optional[FinOpsChatContextIn],
 ) -> Literal["GREETING", "IN_SCOPE", "OUT_OF_SCOPE"]:
     """Determine whether a FinOps chat prompt is a greeting, domain query, or out-of-scope."""
-    q = message.lower().strip()
-    if _FINOPS_GREETING_RE.match(q) or any(
-        k in q for k in ("bạn làm được gì", "có thể hỏi gì", "hỗ trợ gì", "giúp được gì", "hướng dẫn sử dụng")
-    ):
+    q = unicodedata.normalize("NFC", message.lower().strip())
+    if _is_finops_greeting(q):
         return "GREETING"
 
-    if any(term in q for term in _FINOPS_DOMAIN_VN_TERMS) or _FINOPS_DOMAIN_EN_RE.search(q):
+    if _matches_terms(q, _FINOPS_DOMAIN_VN_TERMS) or _FINOPS_DOMAIN_EN_RE.search(q):
         return "IN_SCOPE"
 
     has_selected_rec = bool(context and (context.recommendation_id or context.recommendation_label))
-    if (has_selected_rec or len(history) > 0) and any(term in q for term in _FINOPS_CONTEXT_FOLLOWUP_TERMS):
+    if (has_selected_rec or len(history) > 0) and ("này" in q or _matches_terms(q, _FINOPS_CONTEXT_FOLLOWUP_TERMS)):
         return "IN_SCOPE"
 
     return "OUT_OF_SCOPE"
@@ -758,7 +800,7 @@ def _build_finops_chat_reply(
     context: Optional[FinOpsChatContextIn],
 ) -> tuple[str, list[str], list[str]]:
     """Build a structured Markdown FinOps response from authorized analytics & policies."""
-    q = message.lower()
+    q = unicodedata.normalize("NFC", message.lower())
     currency = summary.get("currency") or "USD"
     total_cost = float(summary.get("total_monthly_cost") or 0.0)
     asset_count = int(summary.get("asset_count") or 0)
@@ -782,7 +824,7 @@ def _build_finops_chat_reply(
         focus_label = context.recommendation_label or context.recommendation_id
         lines.append(f"> Ngữ cảnh đang chọn: **{focus_label}**\n")
 
-    if any(k in q for k in ("quy chế", "quy định", "chính sách", "policy", "iso", "poka-yoke")):
+    if _matches_terms(q, ("quy chế", "quy định", "chính sách", "policy", "iso", "poka-yoke")):
         policy_text, policy_sources = _search_policies(message)
         sources.extend(s for s in policy_sources if s not in sources)
         tool_calls.append("search_policies")
@@ -794,7 +836,7 @@ def _build_finops_chat_reply(
         )
         return "\n".join(lines), sources, tool_calls
 
-    if any(k in q for k in ("giải thích", "chỉ số", "dashboard", "metric")):
+    if _matches_terms(q, ("giải thích", "chỉ số", "dashboard", "metric")):
         lines.extend(
             [
                 "### Giải thích các chỉ số trên Dashboard FinOps",
@@ -807,9 +849,9 @@ def _build_finops_chat_reply(
         )
         return "\n".join(lines), sources, tool_calls
 
-    if any(
-        k in q
-        for k in (
+    if _matches_terms(
+        q,
+        (
             "không được sử dụng",
             "idle",
             "nhàn rỗi",
@@ -864,7 +906,7 @@ def _build_finops_chat_reply(
             d_cost = float(dept.get("total_monthly_cost") or 0.0)
             d_curr = dept.get("currency") or currency
             lines.append(f"- **{d_name}**: {d_cnt} tài sản — **{d_cost:,.2f} {d_curr}/tháng**")
-    if any(k in q for k in ("tăng", "vì sao", "nguyên nhân")):
+    if _matches_terms(q, ("tăng", "vì sao", "nguyên nhân")):
         lines.append(
             "\n**Nguyên nhân chính khiến chi phí đội lên:** các VM cấu hình cao chạy dưới tải (< 5% CPU), "
             "tài nguyên chưa thu hồi sau khi nhân sự offboard (`ORPHANED`), và các tài sản chưa gắn chủ sở hữu."
@@ -1522,10 +1564,10 @@ def ask_chatbot(
 
     decision = evaluate_access(auth.role, intent)
     if intent == "POLICY_QA":
-        q_low = question.lower()
-        if any(
-            k in q_low
-            for k in (
+        q_low = unicodedata.normalize("NFC", question.lower())
+        if _matches_terms(
+            q_low,
+            (
                 "có thể yêu cầu",
                 "được yêu cầu",
                 "được phép yêu cầu",
