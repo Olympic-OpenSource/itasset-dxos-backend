@@ -199,8 +199,14 @@ class InvoiceSummaryData(BaseModel):
     total_vat_vnd: float
     total_payment_vnd: float
     amount_in_words_vi: str
-    audit_hash: str
+    audit_hash: str = Field(
+        description="SHA-256 of the canonical invoice content (excludes invoice number and dates).",
+    )
     poka_yoke_status: Literal["POKA_YOKE_VERIFIED"] = "POKA_YOKE_VERIFIED"
+    signature_status: Literal["UNSIGNED"] = Field(
+        default="UNSIGNED",
+        description="No CA digital signature is applied; the document is an internal statement.",
+    )
 
 
 class GeneratePdfResponse(BaseModel):
@@ -211,10 +217,12 @@ class GeneratePdfResponse(BaseModel):
                     "invoice_number": "0000001",
                     "lookup_code": "DXOS-202612-A1B2C3D4",
                     "bucket": "invoices",
-                    "object_name": "2026-12/0000001.pdf",
-                    "download_url": "http://minio:9000/invoices/2026-12/0000001.pdf?X-Amz-Signature=...",
+                    "object_name": "2026-12/ENG/0000001.pdf",
+                    "download_url": "https://files.example.com/invoices/2026-12/ENG/0000001.pdf?X-Amz-Signature=...",
                     "expires_in_seconds": 7200,
                     "audit_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    "audit_trail_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "signature_status": "UNSIGNED",
                 }
             ]
         }
@@ -227,3 +235,5 @@ class GeneratePdfResponse(BaseModel):
     download_url: str
     expires_in_seconds: int = 7200
     audit_hash: str
+    audit_trail_hash: str = ""
+    signature_status: Literal["UNSIGNED"] = "UNSIGNED"

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import uuid
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,8 @@ from psycopg.rows import dict_row
 from app.auth import AuthContext, apply_rls_context, get_auth_context, get_pg_dsn
 from plugins.invoice_compliance.pdf_exporter import (
     INVOICE_BUCKET,
+    InvoiceFontUnavailableError,
+    InvoiceStorageNotConfiguredError,
     render_invoice_pdf_bytes,
     upload_invoice_pdf_to_minio,
 )
@@ -39,6 +42,8 @@ router = APIRouter(prefix="/api/v1/invoices", tags=["invoices"])
 
 _VN_TZ = timezone(timedelta(hours=7))
 _ALLOWED_INVOICE_ROLES = ("FinOps", "IT_Admin", "Lead")
+_AUDIT_ACTION = "INVOICE_QD1450_GENERATED"
+logger = logging.getLogger(__name__)
 
 
 def _as_uuid_or_none(value: Optional[str]) -> Optional[str]:
@@ -81,11 +86,80 @@ def _require_invoice_role(auth: AuthContext, requested_department_id: Optional[s
     return None
 
 
+def compute_invoice_content_hash(
+    *,
+    billing_period: str,
+    department_code: str,
+    exchange_rate_vnd: float,
+    seller: InvoicePartyInfo,
+    buyer: InvoicePartyInfo,
+    items: list[InvoiceLineItem],
+    total_before_tax_vnd: float,
+    total_vat_vnd: float,
+    total_payment_vnd: float,
+) -> str:
+    """SHA-256 of the canonical invoice content.
+
+    Invoice number, issue date and signing time are excluded on purpose, so the same billing
+    data always yields the same hash: the preview, the XML and the PDF can be compared.
+    """
+    canonical = {
+        "billing_period": billing_period,
+        "department_code": department_code,
+        "exchange_rate_vnd": exchange_rate_vnd,
+        "seller": seller.model_dump(mode="json"),
+        "buyer": buyer.model_dump(mode="json"),
+        "items": [item.model_dump(mode="json") for item in items],
+        "total_before_tax_vnd": total_before_tax_vnd,
+        "total_vat_vnd": total_vat_vnd,
+        "total_payment_vnd": total_payment_vnd,
+    }
+    payload = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _record_invoice_audit(auth: AuthContext, invoice: InvoiceSummaryData, *, export_format: str) -> str:
+    """Append the audit-trail row after the export succeeded; returns the chain hash."""
+    with psycopg.connect(get_pg_dsn(), autocommit=False, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            apply_rls_context(cur, auth)
+            cur.execute(
+                """
+                INSERT INTO asset_audit_trail (
+                    asset_id, actor_id, actor_username, action, entity_type, entity_id, payload
+                )
+                VALUES (NULL, %s::UUID, %s, %s, %s, %s, %s::JSONB)
+                RETURNING current_hash
+                """,
+                (
+                    auth.user_id,
+                    auth.username,
+                    _AUDIT_ACTION,
+                    "finops_invoice",
+                    f"{invoice.department_code}:{invoice.billing_period}",
+                    psycopg.types.json.Jsonb(
+                        {
+                            "invoice_number": invoice.invoice_number,
+                            "billing_period": invoice.billing_period,
+                            "department_code": invoice.department_code,
+                            "export_format": export_format,
+                            "content_hash": invoice.audit_hash,
+                            "total_before_tax_vnd": invoice.total_before_tax_vnd,
+                            "total_vat_vnd": invoice.total_vat_vnd,
+                            "total_payment_vnd": invoice.total_payment_vnd,
+                            "item_count": len(invoice.items),
+                        }
+                    ),
+                ),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return str(row["current_hash"]) if row and row.get("current_hash") else ""
+
+
 def _prepare_invoice_summary(
     req: InvoiceFilterRequest,
     auth: AuthContext,
-    *,
-    record_audit: bool,
 ) -> InvoiceSummaryData:
     scoped_dept_id = _require_invoice_role(auth, req.department_id)
 
@@ -207,68 +281,44 @@ def _prepare_invoice_summary(
             total_payment = total_before_tax + total_vat
             amount_words = number_to_vietnamese_words(int(round(total_payment)))
 
-            # Determine sequential 7-digit invoice number
+            # Next sequential 7-digit invoice number (reserved only when the audit row is written).
             cur.execute(
-                "SELECT COUNT(*)::INT AS cnt FROM asset_audit_trail WHERE action = 'INVOICE_QD1450_GENERATED'"
+                "SELECT COUNT(*)::INT AS cnt FROM asset_audit_trail WHERE action = %s",
+                (_AUDIT_ACTION,),
             )
             cnt_row = cur.fetchone()
             next_seq = (int(cnt_row["cnt"]) if cnt_row and cnt_row.get("cnt") is not None else 0) + 1
             invoice_number = f"{next_seq:07d}"
+        # Read-only so far: nothing is written until the export actually succeeds.
+        conn.rollback()
 
-            entity_id = f"{dept_code}:{req.billing_period}"
-            if record_audit:
-                cur.execute(
-                    """
-                    INSERT INTO asset_audit_trail (
-                        asset_id, actor_id, actor_username, action, entity_type, entity_id, payload
-                    )
-                    VALUES (NULL, %s::UUID, %s, %s, %s, %s, %s::JSONB)
-                    RETURNING current_hash
-                    """,
-                    (
-                        auth.user_id,
-                        auth.username,
-                        "INVOICE_QD1450_GENERATED",
-                        "finops_invoice",
-                        entity_id,
-                        psycopg.types.json.Jsonb(
-                            {
-                                "invoice_number": invoice_number,
-                                "billing_period": req.billing_period,
-                                "department_code": dept_code,
-                                "total_before_tax_vnd": total_before_tax,
-                                "total_vat_vnd": total_vat,
-                                "total_payment_vnd": total_payment,
-                                "item_count": len(line_items),
-                            }
-                        ),
-                    ),
-                )
-                audit_row = cur.fetchone()
-                audit_hash = str(audit_row["current_hash"])
-                conn.commit()
-            else:
-                cur.execute(
-                    "SELECT current_hash FROM asset_audit_trail ORDER BY id DESC LIMIT 1"
-                )
-                latest_row = cur.fetchone()
-                if latest_row and latest_row.get("current_hash"):
-                    audit_hash = str(latest_row["current_hash"])
-                else:
-                    digest_seed = json.dumps(
-                        {
-                            "entity_id": entity_id,
-                            "total_payment_vnd": total_payment,
-                            "item_count": len(line_items),
-                        },
-                        sort_keys=True,
-                    ).encode("utf-8")
-                    audit_hash = hashlib.sha256(digest_seed).hexdigest()
+    seller_info = InvoicePartyInfo(
+        name=req.seller_name.strip(),
+        tax_code=req.seller_tax_code.strip(),
+        address=req.seller_address.strip(),
+    )
+    buyer_info = InvoicePartyInfo(
+        name=req.buyer_name.strip() or dept_name,
+        tax_code=req.buyer_tax_code.strip(),
+        address=req.buyer_address.strip(),
+        department_code=dept_code,
+        lead_name=lead_name,
+    )
+    audit_hash = compute_invoice_content_hash(
+        billing_period=req.billing_period,
+        department_code=dept_code,
+        exchange_rate_vnd=req.exchange_rate_vnd,
+        seller=seller_info,
+        buyer=buyer_info,
+        items=line_items,
+        total_before_tax_vnd=total_before_tax,
+        total_vat_vnd=total_vat,
+        total_payment_vnd=total_payment,
+    )
 
     now_vn = datetime.now(_VN_TZ)
     period_compact = req.billing_period.replace("-", "")
     lookup_code = f"DXOS-{period_compact}-{audit_hash[:8].upper()}"
-    buyer_display_name = req.buyer_name.strip() or dept_name
 
     return InvoiceSummaryData(
         invoice_template_code="1/001",
@@ -285,18 +335,8 @@ def _prepare_invoice_summary(
         department_code=dept_code,
         department_name=dept_name,
         lead_name=lead_name,
-        seller_info=InvoicePartyInfo(
-            name=req.seller_name.strip(),
-            tax_code=req.seller_tax_code.strip(),
-            address=req.seller_address.strip(),
-        ),
-        buyer_info=InvoicePartyInfo(
-            name=buyer_display_name,
-            tax_code=req.buyer_tax_code.strip(),
-            address=req.buyer_address.strip(),
-            department_code=dept_code,
-            lead_name=lead_name,
-        ),
+        seller_info=seller_info,
+        buyer_info=buyer_info,
         items=line_items,
         taxable_subtotal_vnd=taxable_subtotal,
         non_taxable_subtotal_vnd=non_taxable_subtotal,
@@ -314,8 +354,19 @@ def validate_finops_invoice(
     req: InvoiceFilterRequest,
     auth: AuthContext = Depends(get_auth_context),
 ) -> InvoiceSummaryData:
-    """Validate FinOps billing data against Poka-yoke rules and return invoice preview."""
-    return _prepare_invoice_summary(req, auth, record_audit=False)
+    """Validate FinOps billing data against Poka-yoke rules and return invoice preview (no audit write)."""
+    return _prepare_invoice_summary(req, auth)
+
+
+def _audit_or_500(auth: AuthContext, invoice: InvoiceSummaryData, export_format: str) -> str:
+    try:
+        return _record_invoice_audit(auth, invoice, export_format=export_format)
+    except Exception as exc:
+        logger.exception("Invoice audit trail write failed (%s)", export_format)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Không ghi được nhật ký kiểm toán cho hóa đơn. Vui lòng thử lại sau.",
+        ) from exc
 
 
 @router.post("/export-xml")
@@ -323,14 +374,20 @@ def export_finops_invoice_xml(
     req: InvoiceFilterRequest,
     auth: AuthContext = Depends(get_auth_context),
 ) -> Response:
-    """Validate via Poka-yoke, record SHA-256 audit entry, and export QD 1450/QD-TCT XML."""
-    invoice = _prepare_invoice_summary(req, auth, record_audit=True)
+    """Validate via Poka-yoke, export QD 1450/QD-TCT XML, then record the SHA-256 audit entry."""
+    invoice = _prepare_invoice_summary(req, auth)
     xml_text = build_qd1450_xml(invoice)
-    filename = f"hoadon_qd1450_{req.billing_period}.xml"
+    audit_trail_hash = _audit_or_500(auth, invoice, "XML")
+    filename = f"hoadon_qd1450_{invoice.department_code}_{req.billing_period}.xml"
     return Response(
         content=xml_text.encode("utf-8"),
         media_type="application/xml; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Invoice-Content-Hash": invoice.audit_hash,
+            "X-Audit-Trail-Hash": audit_trail_hash,
+            "Access-Control-Expose-Headers": "Content-Disposition, X-Invoice-Content-Hash, X-Audit-Trail-Hash",
+        },
     )
 
 
@@ -340,15 +397,31 @@ def generate_finops_invoice_pdf(
     auth: AuthContext = Depends(get_auth_context),
 ) -> GeneratePdfResponse:
     """Validate via Poka-yoke, render Vietnamese PDF, upload to MinIO, and return 2h presigned URL."""
-    invoice = _prepare_invoice_summary(req, auth, record_audit=True)
-    pdf_bytes = render_invoice_pdf_bytes(invoice)
+    invoice = _prepare_invoice_summary(req, auth)
     try:
-        object_name, download_url = upload_invoice_pdf_to_minio(invoice, pdf_bytes, expires_hours=2)
-    except Exception as exc:
+        pdf_bytes = render_invoice_pdf_bytes(invoice)
+    except InvoiceFontUnavailableError as exc:
+        logger.error("Invoice PDF font unavailable: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Không thể lưu trữ hóa đơn PDF lên MinIO: {exc}",
+            detail="Máy chủ chưa có font Unicode để xuất PDF tiếng Việt. Liên hệ quản trị hệ thống.",
         ) from exc
+    try:
+        object_name, download_url = upload_invoice_pdf_to_minio(invoice, pdf_bytes, expires_hours=2)
+    except InvoiceStorageNotConfiguredError as exc:
+        logger.error("Invoice storage not configured: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Kho lưu trữ hóa đơn chưa được cấu hình. Liên hệ quản trị hệ thống.",
+        ) from exc
+    except Exception as exc:
+        logger.exception("Invoice PDF upload to object storage failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Không thể lưu trữ hóa đơn PDF lúc này. Vui lòng thử lại sau.",
+        ) from exc
+
+    audit_trail_hash = _audit_or_500(auth, invoice, "PDF")
 
     return GeneratePdfResponse(
         invoice_number=invoice.invoice_number,
@@ -358,4 +431,6 @@ def generate_finops_invoice_pdf(
         download_url=download_url,
         expires_in_seconds=7200,
         audit_hash=invoice.audit_hash,
+        audit_trail_hash=audit_trail_hash,
+        signature_status=invoice.signature_status,
     )
