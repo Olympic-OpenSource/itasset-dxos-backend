@@ -11,6 +11,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
+COPY plugins/invoice_compliance/ ./plugins/invoice_compliance/
 COPY data/policies/ ./data/policies/
 
 EXPOSE 8000
