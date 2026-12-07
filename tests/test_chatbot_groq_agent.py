@@ -108,6 +108,7 @@ def test_ask_runs_tool_loop_then_answers():
 def test_keyword_fallback_routes_common_questions():
     assert classify_intent("Phòng ban nào tốn nhiều nhất?") == "FINOPS_ANALYTICS"
     assert classify_intent("Có bao nhiêu máy ảo đang chạy?") == "ASSET_STATUS"
+    assert classify_intent("Co bao nhieu may ao dang chay?") == "ASSET_STATUS"
     assert classify_intent("Tôi nên cắt giảm gì?") == "FINOPS_ANALYTICS"
 
 

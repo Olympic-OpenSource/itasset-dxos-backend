@@ -72,7 +72,7 @@ Mọi endpoint công khai đều đi qua APISIX (`:9080`) với xác thực JWT 
 | Phê duyệt | `POST /api/v1/requests/{request_id}/decision` | `Lead`, `IT_Admin` | Phê duyệt/từ chối đơn và phát sự kiện cấp phát (`n8n` hoặc dispatch trực tiếp) |
 | Offboarding | `POST /api/v1/hr/offboard/{user_id}` | `IT_Admin` | Khởi tạo quy trình thu hồi định danh & tài sản cho nhân sự nghỉ việc |
 | Kiểm toán | `GET /api/v1/audit/trail`, `GET /api/v1/audit/verify` | Đã đăng nhập | Tra cứu sổ cái `asset_audit_trail` và kiểm chứng chuỗi băm SHA-256 bằng SQL gốc |
-| Phân tích chi phí | `GET /api/v1/analytics/costs/summary`, `GET /api/v1/analytics/metabase/embed` | Theo kiểm soát trong `analytics.py` | Tổng hợp chi phí đa tiền tệ, Shadow IT và cấp URL nhúng Metabase ký HS256 |
+| Phân tích chi phí | `GET /api/v1/analytics/costs/summary`, `GET /api/v1/analytics/embedded-url`, `GET /api/v1/analytics/metabase/embed` (tương thích v1.0) | Keycloak. URL nhúng mới dành cho FinOps, IT_Admin và Lead có phạm vi phòng ban | Tổng hợp chi phí đa tiền tệ, Shadow IT và cấp URL nhúng Metabase ký HS256 |
 | FinOps AI | `GET /api/v1/finops/status`, `GET /api/v1/finops/recommendations` | Đã đăng nhập | Trạng thái kết nối plugin FinOps AI và danh sách khuyến nghị tiết kiệm |
 | FinOps AI | `GET /api/v1/finops/recommendations/export` | `FinOps`, `IT_Admin` | Xuất CSV toàn bộ khuyến nghị đang ở trạng thái `OPEN` |
 | FinOps AI | `POST /api/v1/finops/scan`, `POST /api/v1/finops/execute/{rec_id}` | `FinOps`, `IT_Admin` | Gọi `plugin-finops-ai` (`/analyze`, trả `503` nếu offline); thực thi thu hồi 1 chạm có ghi sổ cái |
@@ -154,7 +154,11 @@ docker compose --profile plugin-finops up -d --build
 
 > [!IMPORTANT]
 > Khi chạy `docker compose up -d` riêng lẻ hoặc cùng `itasset-dxos-core/scripts/start-all.sh`, đảm bảo các giá trị `POSTGRES_APP_PASSWORD`, `KEYCLOAK_CLIENT_SECRET`, `KEYCLOAK_ADMIN_PASSWORD` và `INTERNAL_API_TOKEN` khớp với cấu hình của `itasset-dxos-core`.
-> Để bật trợ lý hội thoại bằng Groq LLM, điền `GROQ_API_KEY` trong `.env` (không commit `.env`). Nếu để trống, chatbot tự động chuyển sang chế độ trả lời cục bộ xác định.
+> Điền `GROQ_API_KEY` trong `.env` để ưu tiên Groq. Giữ khóa ở backend.
+> Để dùng Ollama khi Groq thiếu khóa hoặc gặp lỗi, chạy profile `plugin-finops`, tải model bằng `docker compose --profile plugin-finops exec ollama ollama pull qwen2.5:1.5b` và đặt `CHATBOT_USE_OLLAMA=true`. Chạy `docker compose up -d --no-deps itasset-backend` để nạp cấu hình.
+> Ollama phân loại câu hỏi có dấu hiệu liên quan đến CNTT mà bộ luật chưa nhận diện được và có thể diễn đạt lại câu trả lời đối với ý định đã xác định. Backend lọc dữ liệu theo quyền tài khoản và dùng câu trả lời theo luật khi mô hình không khả dụng. Khi chạy trên domain, để backend gọi `http://ollama:11434` qua mạng Docker nội bộ.
+
+Cấu hình Metabase, Keycloak và APISIX cho trang `/analytics` theo [hướng dẫn Signed Embedding](docs/METABASE_SIGNED_EMBEDDING_SETUP.md).
 
 ### 4.3. Nạp dữ liệu mở & đồng bộ tài khoản vào PostgreSQL + Keycloak
 
