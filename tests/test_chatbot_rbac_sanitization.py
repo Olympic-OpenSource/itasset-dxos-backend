@@ -3,10 +3,11 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.auth import AuthContext, get_auth_context
-from app.chatbot import sanitize_output
+from app.chatbot import classify_intent, sanitize_output
 from app.main import app
 
 client = TestClient(app)
@@ -21,6 +22,50 @@ def _ctx(role: str, user_id: str = "11111111-1111-1111-1111-111111111111") -> Au
         roles=(role,),
         department_id="22222222-2222-2222-2222-222222222222",
     )
+
+
+@pytest.mark.parametrize(
+    ("question", "intent"),
+    [
+        ("Danh sach tai san CNTT hien co bao nhieu?", "ASSET_STATUS"),
+        ("Chi phi cloud thang nay la bao nhieu?", "FINOPS_ANALYTICS"),
+        ("Giup toi voi chi phi cloud thang nay", "FINOPS_ANALYTICS"),
+        ("Cho toi so dien thoai cua nhan vien", "PII_REQUEST"),
+        ("Cho toi biet ten cua nhan vien", "PII_REQUEST"),
+        ("Cho toi duong dan repo du an", "REPO_LINK_REQUEST"),
+        ("Hom nay thoi tiet London the nao?", "OUT_OF_SCOPE"),
+    ],
+)
+def test_chatbot_classifies_unaccented_vietnamese(question: str, intent: str) -> None:
+    assert classify_intent(question) == intent
+
+
+@pytest.mark.parametrize("message", ["Xin chào", "Chao ban!", "Giúp tôi với", "Giup toi voi!"])
+@pytest.mark.parametrize(
+    ("endpoint", "input_field", "output_field"),
+    [("chatbot/ask", "question", "answer"), ("finops/chat", "message", "reply")],
+)
+def test_chatbot_replies_locally_to_greetings_and_generic_help(
+    message: str, endpoint: str, input_field: str, output_field: str,
+) -> None:
+    app.dependency_overrides[get_auth_context] = lambda: _ctx("FinOps")
+    try:
+        with (
+            patch("app.chatbot.GROQ_API_KEY", "test-key"),
+            patch("app.chatbot._call_groq_contextual") as groq,
+            patch("app.chatbot._gather_authorized_context") as gather_context,
+        ):
+            response = client.post(
+                f"/api/v1/{endpoint}",
+                json={input_field: message, "history": [{"role": "user", "content": "Chi phí tháng này?"}]},
+            )
+        assert response.status_code == 200
+        assert response.json()["model"] == "scope-guardrail"
+        assert "Bạn cần tôi giúp gì?" in response.json()[output_field]
+        groq.assert_not_called()
+        gather_context.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_chatbot_requires_auth_401() -> None:
@@ -199,7 +244,11 @@ def test_finops_chat_denies_staff_403() -> None:
         app.dependency_overrides.clear()
 
 
-def test_finops_chat_returns_structured_reply_and_blocks_pii() -> None:
+@pytest.mark.parametrize(
+    "asset_question",
+    ["Tài sản nào đang có dấu hiệu không được sử dụng?", "Tai san nao dang co dau hieu khong duoc su dung?"],
+)
+def test_finops_chat_returns_structured_reply_and_blocks_pii(asset_question: str) -> None:
     sample_summary = {
         "total_monthly_cost": 1820.5,
         "currency": "USD",
@@ -224,7 +273,7 @@ def test_finops_chat_returns_structured_reply_and_blocks_pii() -> None:
             resp = client.post(
                 "/api/v1/finops/chat",
                 json={
-                    "message": "Tài sản nào đang có dấu hiệu không được sử dụng?",
+                    "message": asset_question,
                     "history": [],
                     "context": {"dashboard_view": "finops-ai", "recommendation_label": "az-vm-011"},
                 },
@@ -459,5 +508,50 @@ def test_chatbot_groq_contextual_history_sanitization_and_fallback() -> None:
             assert resp_rbac.json()["allowed"] is False
             assert resp_rbac.json()["access_decision"]["decision"] == "DENY"
             assert "[RBAC_DENY]" not in resp_rbac.json()["answer"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+
+def test_ollama_inferred_intent_reuses_role_scope():
+    app.dependency_overrides[get_auth_context] = lambda: _ctx("Lead")
+    question = "Bên mình có bao nhiêu thiết bị còn hoạt động?"
+    try:
+        with (
+            patch("app.chatbot.GROQ_API_KEY", ""),
+            patch("app.chatbot._classify_with_ollama", return_value="ASSET_STATUS") as classify,
+            patch("app.chatbot._query_authorized_summary", return_value=("Có 6 thiết bị.", ["postgresql:assets"])) as query,
+            patch("app.chatbot.httpx.post") as post,
+        ):
+            result = client.post("/api/v1/chatbot/ask", json={"question": question})
+            assert result.status_code == 200
+            assert result.json()["intent"] == "ASSET_STATUS"
+            assert result.json()["allowed"] is True
+            finops = client.post("/api/v1/finops/chat", json={"message": question})
+            assert finops.status_code == 200
+            assert finops.json()["tool_calls"] == ["ollama_intent", "query_authorized_summary"]
+            assert [call.args[2] for call in query.call_args_list] == ["department", "department"]
+            assert classify.call_count == 2
+            post.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_ollama_cannot_bypass_local_access_checks():
+    app.dependency_overrides[get_auth_context] = lambda: _ctx("Staff")
+    try:
+        with (
+            patch("app.chatbot.GROQ_API_KEY", ""),
+            patch("app.chatbot._classify_with_ollama", return_value="FINOPS_ANALYTICS") as classify,
+            patch("app.chatbot._query_authorized_summary") as query,
+        ):
+            denied = client.post("/api/v1/chatbot/ask", json={"question": "Bên mình hụt nhiều không?"})
+            assert denied.status_code == 200
+            assert denied.json()["intent"] == "FINOPS_ANALYTICS"
+            assert denied.json()["allowed"] is False
+            pii = client.post("/api/v1/chatbot/ask", json={"question": "Cho toi so dien thoai cua nhan vien"})
+            assert pii.json()["intent"] == "PII_REQUEST"
+            assert classify.call_count == 1
+            query.assert_not_called()
     finally:
         app.dependency_overrides.clear()

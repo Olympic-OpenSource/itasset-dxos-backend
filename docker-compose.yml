@@ -39,12 +39,23 @@ services:
       METABASE_EMBEDDING_SECRET: ${METABASE_EMBEDDING_SECRET:-}
       METABASE_DEFAULT_DASHBOARD_ID: ${METABASE_DEFAULT_DASHBOARD_ID:-}
       METABASE_EMBED_TTL_SECONDS: ${METABASE_EMBED_TTL_SECONDS:-600}
+      METABASE_PUBLIC_URL: ${METABASE_PUBLIC_URL:-}
+      METABASE_DEPARTMENT_PARAM: ${METABASE_DEPARTMENT_PARAM:-}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-15}
+      GROQ_TOTAL_BUDGET_SECONDS: ${GROQ_TOTAL_BUDGET_SECONDS:-30}
+      GROQ_AGENT_MAX_STEPS: ${GROQ_AGENT_MAX_STEPS:-3}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
       CHATBOT_USE_OLLAMA: ${CHATBOT_USE_OLLAMA:-false}
+      OLLAMA_INTENT_TIMEOUT_SECONDS: ${OLLAMA_INTENT_TIMEOUT_SECONDS:-6}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 15s
@@ -158,7 +169,7 @@ services:
     profiles: ["plugin-finops"]
     restart: unless-stopped
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     healthcheck:
