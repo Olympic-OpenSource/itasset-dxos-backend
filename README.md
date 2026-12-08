@@ -50,7 +50,7 @@ Tất cả container gắn vào mạng Docker ngoài `dxos-net` (`external: true
 
 | Nhóm | Gói & Phiên bản đã ghim |
 | :--- | :--- |
-| Backend Core (`requirements.txt`) | `fastapi==0.115.6`, `uvicorn[standard]==0.32.1`, `pydantic==2.10.3`, `psycopg[binary]==3.2.3`, `httpx==0.28.1` |
+| Backend Core (`requirements.txt`) | `fastapi==0.115.6`, `uvicorn[standard]==0.32.1`, `pydantic==2.10.3`, `psycopg[binary]==3.2.3`, `httpx==0.28.1`, `PyJWT==2.10.1`, `reportlab==4.5.1`, `minio==7.2.15` |
 | Plugin IAM Lifecycle | `fastapi==0.115.6`, `uvicorn[standard]==0.32.1`, `pydantic==2.10.3`, `httpx==0.28.1` |
 | Plugin Infra Provisioner | `fastapi==0.115.6`, `uvicorn[standard]==0.32.1`, `pydantic==2.10.3`, `httpx==0.28.1`, `docker==7.1.0` |
 | Plugin FinOps AI | Bộ Core + `qdrant-client==1.13.3`, `fastembed==0.6.0` |
@@ -63,7 +63,7 @@ Mọi endpoint công khai đều đi qua APISIX (`:9080`) với xác thực JWT 
 | Phân hệ | Endpoint | Quyền truy cập | Chức năng |
 | :--- | :--- | :--- | :--- |
 | Hệ thống | `GET /health` | Công khai | Healthcheck của dịch vụ Backend |
-| Tài sản (ITAM) | `GET /api/v1/assets` | Đã đăng nhập | Danh sách tài sản kèm nhãn TTL (`Staff` lọc theo cá nhân/phòng ban; `IT_Admin`/`FinOps` xem toàn cục) |
+| Tài sản (ITAM) | `GET /api/v1/assets` *(hỗ trợ `?mine=true`)* | Đã đăng nhập | Danh sách tài sản kèm nhãn TTL; tham số tùy chọn `mine=true` lọc riêng tài sản gán cho người gọi (`assigned_to == user_id`) mà vẫn giữ nguyên RLS cho `Staff` |
 | Tài sản (ITAM) | `POST /api/v1/assets` | `IT_Admin` | Khởi tạo tài sản trực tiếp và ghi sổ cái SHA-256 |
 | Nhân sự | `GET /api/v1/users` | Đã đăng nhập | Danh bạ nhân sự theo phạm vi vai trò |
 | Yêu cầu & Báo giá | `GET /api/v1/requests`, `POST /api/v1/requests` | Đã đăng nhập (có bản ghi `users`) | Xem lịch sử đơn; tạo yêu cầu cấp phát/gia hạn sandbox hoặc SaaS (chặn Poka-yoke `422` & ngân sách) |
@@ -76,7 +76,8 @@ Mọi endpoint công khai đều đi qua APISIX (`:9080`) với xác thực JWT 
 | FinOps AI | `GET /api/v1/finops/status`, `GET /api/v1/finops/recommendations` | Đã đăng nhập | Trạng thái kết nối plugin FinOps AI và danh sách khuyến nghị tiết kiệm |
 | FinOps AI | `GET /api/v1/finops/recommendations/export` | `FinOps`, `IT_Admin` | Xuất CSV toàn bộ khuyến nghị đang ở trạng thái `OPEN` |
 | FinOps AI | `POST /api/v1/finops/scan`, `POST /api/v1/finops/execute/{rec_id}` | `FinOps`, `IT_Admin` | Gọi `plugin-finops-ai` (`/analyze`, trả `503` nếu offline); thực thi thu hồi 1 chạm có ghi sổ cái |
-| Trợ lý AI | `GET /api/v1/chatbot/capabilities`, `POST /api/v1/chatbot/ask`, `POST /api/v1/finops/chat` | Theo RBAC trong `chatbot.py` | Hỏi đáp quy chế và FinOps có lọc PII và giới hạn phạm vi dữ liệu theo vai trò |
+| Hóa đơn FinOps QĐ 1450 | `POST /api/v1/invoices/validate`<br>`POST /api/v1/invoices/export-xml`<br>`POST /api/v1/invoices/generate-pdf` | `FinOps`, `IT_Admin`, `Lead` (theo phòng ban) | Kiểm tra Poka-yoke (`HTTP 422`: MST, thuế suất, tài sản `ORPHANED`, đơn `PENDING`), xuất XML QĐ 1450 kèm SHA-256 & đọc số tiền bằng chữ tiếng Việt, xuất PDF Unicode (`fonts-dejavu-core`) lên MinIO bucket `invoices` trả Presigned URL 2 giờ (`signature_status: "UNSIGNED"`) |
+| Trợ lý AI | `GET /api/v1/chatbot/capabilities`, `POST /api/v1/chatbot/ask`, `POST /api/v1/finops/chat` | Theo RBAC trong `chatbot.py` | Hỏi đáp quy chế và FinOps (Groq tool-calling agent có RBAC server-side / Ollama / fallback xác định, hỗ trợ tiếng Việt không dấu & lọc PII) |
 | Nội bộ (Internal) | `POST /api/v1/internal/requests/{request_id}/decision`<br>`POST /api/v1/internal/users/{user_id}/orphan-assets`<br>`PATCH /api/v1/internal/assets/{asset_id}/provisioned`<br>`PATCH /api/v1/internal/assets/{asset_id}/revoked` | `X-Internal-Token` (chặn ở APISIX) | Callback nội bộ từ n8n/Telegram và các plugin IAM/Infra để cập nhật trạng thái và ghi sổ cái |
 
 ---
@@ -89,10 +90,12 @@ itasset-dxos-backend/
 │   ├── CODEOWNERS
 │   └── workflows/ci.yml              # Backend CI: Gitleaks, SPDX, NV-18 CSV Audit, pytest, Docker Buildx
 ├── app/
-│   ├── main.py                       # FastAPI endpoints, kiểm soát Poka-yoke, ghi sổ cái & điều phối sự kiện
+│   ├── main.py                       # FastAPI endpoints, bộ lọc ?mine=true, Poka-yoke, ghi sổ cái & điều phối sự kiện
 │   ├── auth.py                       # Giải mã JWT Bearer, ánh xạ bảng users, nạp RLS session GUCs
-│   ├── analytics.py                  # Tổng hợp chi phí theo phòng ban/tiền tệ & ký JWT nhúng Metabase
-│   ├── chatbot.py                    # Trợ lý FinOps & quy chế (Groq/Ollama/fallback), RBAC & lọc PII
+│   ├── analytics.py                  # Tổng hợp chi phí theo phòng ban/tiền tệ & hỗ trợ Metabase embed
+│   ├── routers/
+│   │   └── analytics_embed.py        # GET /api/v1/analytics/embedded-url (JWT HS256 600s, RBAC theo phòng ban)
+│   ├── chatbot.py                    # Trợ lý FinOps & quy chế (Groq tool-calling agent/Ollama/fallback), RBAC & lọc PII
 │   ├── finops_csv.py                 # Định dạng xuất CSV khuyến nghị FinOps OPEN
 │   ├── pricing.py                    # Định giá sandbox từ dữ liệu cloud_pricing
 │   └── ttl.py                        # Tính nhãn trạng thái hạn dùng TTL (NONE/ACTIVE/EXPIRING/EXPIRED)
@@ -104,11 +107,13 @@ itasset-dxos-backend/
 ├── docs/
 │   ├── ANALYTICS_BACKEND_CONTRACT.md # Hợp đồng API Analytics & Metabase Embed
 │   ├── CHATBOT_API.md                # Đặc tả API Chatbot RBAC & Sanitization
+│   ├── METABASE_SIGNED_EMBEDDING_SETUP.md # Hướng dẫn cấu hình Metabase Signed Embedding JWT
 │   └── mock_responses.json           # Dữ liệu phản hồi mẫu tham chiếu cho Frontend
 ├── plugins/
 │   ├── iam-lifecycle/                # Port 8001: Khóa Keycloak & gắn cờ ORPHANED
 │   ├── infra-provisioner/            # Port 8002: Cấp phát & quét thu hồi container sandbox theo TTL
-│   └── finops-ai/                    # Port 8003: Phân tích lãng phí, Qdrant RAG & Ollama (profile plugin-finops)
+│   ├── finops-ai/                    # Port 8003: Phân tích lãng phí, Qdrant RAG & Ollama (profile plugin-finops)
+│   └── invoice_compliance/           # Plugin hóa đơn FinOps QĐ 1450 (Poka-yoke 422, XML, PDF Unicode + MinIO)
 ├── scripts/
 │   ├── fetch_and_prepare_open_data.py# Chuẩn hóa dữ liệu mở vào data/processed/
 │   ├── seed_data.py                  # Nạp 5 phòng ban, 50 user (đồng bộ Keycloak), 100 VM, 5.892 telemetry, 2.797 pricing, 10 SaaS
@@ -119,14 +124,21 @@ itasset-dxos-backend/
 ├── tests/
 │   ├── test_api_poka_yoke.py         # Kiểm thử Poka-yoke 422, RBAC, internal token, fallback offline
 │   ├── test_analytics_api.py         # Kiểm thử Analytics summary & Metabase signed embed
-│   ├── test_chatbot_rbac_sanitization.py # Kiểm thử phân quyền chatbot & lọc PII
+│   ├── test_analytics_embed.py       # Kiểm thử hợp đồng GET /api/v1/analytics/embedded-url, JWT 600s & RBAC
+│   ├── test_assets_mine_filter.py    # Kiểm thử bộ lọc ?mine=true tương thích ngược và RLS
+│   ├── test_chatbot_groq_agent.py    # Kiểm thử Groq tool-calling agent, RBAC per-tool & câu hỏi nối tiếp
+│   ├── test_chatbot_ollama_guard.py  # Kiểm thử chống hallucination & từ chối sai khi chạy Ollama
+│   ├── test_chatbot_rbac_sanitization.py # Kiểm thử phân quyền chatbot, tiếng Việt không dấu & lọc PII
+│   ├── test_invoice_compliance.py    # Kiểm thử Poka-yoke 422, XML QĐ 1450, PDF Unicode & MinIO presigned URL
 │   └── test_quote_dashboard_ttl.py   # Kiểm thử báo giá cloud_pricing, dashboard theo vai trò & TTL
 ├── .env.example                      # Biến môi trường mẫu
 ├── .gitleaks.toml                    # Cấu hình allowlist Gitleaks cho dữ liệu kiểm thử & placeholder
-├── Dockerfile                        # Image itasset-backend (python:3.12-slim, cổng 8000)
+├── CHANGELOG.md                      # Lịch sử phiên bản (v1.0.0 -> v1.1.0)
+├── Dockerfile                        # Image itasset-backend (python:3.12-slim + fonts-dejavu-core, cổng 8000)
 ├── docker-compose.yml                # Backend + 3 plugin + Qdrant & Ollama (profile plugin-finops)
 ├── pyproject.toml                    # Cấu hình pytest
 ├── requirements.txt                  # Phụ thuộc Python lõi
+├── THIRD_PARTY_LICENSES.md           # Hồ sơ giấy phép phần mềm & thư viện bên thứ ba
 ├── LICENSE                           # Apache License 2.0
 └── README.md
 ```

@@ -14,7 +14,8 @@ Tất cả các thay đổi đáng chú ý của kho lưu trữ **`itasset-dxos-
   - Xuất XML chuẩn QĐ 1450/QĐ-TCT (`POST /api/v1/invoices/export-xml`) kèm đọc số tiền bằng chữ tiếng Việt và hash nội dung SHA-256 tất định.
   - Xuất PDF tiếng Việt Unicode (`ReportLab` + `fonts-dejavu-core` hệ thống tuân thủ PoF-05), đẩy MinIO bucket `invoices` và ký Presigned URL 2h theo `MINIO_PUBLIC_ENDPOINT`.
   - Ghi rõ trạng thái trung thực `signature_status = "UNSIGNED"` (`CHƯA KÝ SỐ`) và hiển thị `"Ban Quản trị FinOps / Toàn hệ thống"` cho bảng kê tổng toàn hệ thống.
-- **Tuân thủ Mã nguồn mở & Kiểm thử:** Bổ sung `THIRD_PARTY_LICENSES.md` (`PyJWT`, `reportlab`, `minio`), gỡ 2 tệp font nhị phân `.ttf` khỏi Git chuyển sang `fonts-dejavu-core` trong `Dockerfile`, mở rộng `tests/test_assets_mine_filter.py` và `tests/test_invoice_compliance.py`.
+- **Chatbot FinOps AI (`app/chatbot.py` — PR #23):** Nâng cấp luồng Groq thành tool-calling agent (`query_itasset_data`, `search_policies`) với kiểm tra RBAC lại phía server trên từng lượt gọi tool, hỗ trợ câu hỏi nối tiếp theo ngữ cảnh hội thoại và nhận diện câu hỏi tiếng Việt không dấu.
+- **Tuân thủ Mã nguồn mở & Kiểm thử:** Bổ sung `THIRD_PARTY_LICENSES.md` (`PyJWT`, `reportlab`, `minio`), gỡ 2 tệp font nhị phân `.ttf` khỏi Git chuyển sang `fonts-dejavu-core` trong `Dockerfile`, mở rộng `tests/test_assets_mine_filter.py`, `tests/test_invoice_compliance.py`, `tests/test_analytics_embed.py` và `tests/test_chatbot_groq_agent.py` (**143/143** test PASS, **44/44** tệp đạt chuẩn SPDX Apache-2.0).
 
 ## [1.0.0] - 2026-12-06
 
