@@ -500,6 +500,20 @@ def seed_vm_assets_and_telemetry(
         )
         asset_id_map[tag] = cur.fetchone()[0]
 
+    # Shift telemetry timestamps relative to current UTC day so the 30-day Azure trace window
+    # always ends today and satisfies FinOps P1-1 freshness (<=48h) and trailing NOW()-14d checks.
+    parsed_timestamps = [
+        dt.datetime.fromisoformat(item["recorded_at"].replace("Z", "+00:00"))
+        for item in telemetry_raw
+    ]
+    time_shift = dt.timedelta(0)
+    if parsed_timestamps:
+        max_ts = max(parsed_timestamps)
+        anchor_utc = dt.datetime.now(dt.timezone.utc).replace(
+            hour=max_ts.hour, minute=max_ts.minute, second=max_ts.second, microsecond=0
+        )
+        time_shift = anchor_utc - max_ts
+
     # Idempotent telemetry reload: delete existing metrics for seeded asset IDs in same tx then batch insert
     asset_uuid_list = list(asset_id_map.values())
     cur.execute("DELETE FROM telemetry_metrics WHERE asset_id = ANY(%s::uuid[])", (asset_uuid_list,))
@@ -510,9 +524,9 @@ def seed_vm_assets_and_telemetry(
             item["metric_value"],
             item["unit"],
             item["labels"],
-            item["recorded_at"],
+            (ts + time_shift).strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
-        for item in telemetry_raw
+        for item, ts in zip(telemetry_raw, parsed_timestamps)
     ]
     cur.executemany(
         """
