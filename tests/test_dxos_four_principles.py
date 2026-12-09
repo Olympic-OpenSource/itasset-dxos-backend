@@ -72,7 +72,7 @@ def test_principle_1_cold_datalake_archive_uploads_gzip_and_sha256_manifest():
                     "action": "SANDBOX_PROVISIONED",
                     "entity_type": "asset",
                     "entity_id": "az-vm-001",
-                    "previous_hash": "0" * 64,
+                    "prev_hash": "0" * 64,
                     "current_hash": "a" * 64,
                     "created_at": "2026-11-15T00:00:00Z",
                 }
@@ -209,7 +209,7 @@ def test_principle_3_openlineage_and_data_quality_metrics():
             {"total_metrics": 5892, "latest_recorded_at": datetime.now(timezone.utc), "freshness_hours": 6.5},
             {"cnt": 2},
             {"cnt": 150},
-            {"is_valid": True},
+            {"broken_links": 0},
         ]
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cur

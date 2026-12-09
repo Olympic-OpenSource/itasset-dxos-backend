@@ -266,7 +266,7 @@ def archive_cold_datalake(
                 cur.execute(
                     """
                     SELECT id::TEXT, actor_username, action, entity_type, entity_id,
-                           previous_hash, current_hash, created_at::TEXT
+                           prev_hash, current_hash, created_at::TEXT
                       FROM asset_audit_trail
                      WHERE created_at <= NOW() - (%s || ' days')::INTERVAL
                      ORDER BY created_at ASC
@@ -526,12 +526,23 @@ def get_data_lineage_and_quality(auth: AuthContext = Depends(get_auth_context)) 
             cur.execute("SELECT COUNT(*)::INT AS cnt FROM asset_audit_trail")
             audit_cnt = (cur.fetchone() or {}).get("cnt", 0)
 
-            cur.execute("SELECT * FROM verify_audit_chain()")
+            cur.execute(
+                """
+                SELECT COUNT(*)::INT AS broken_links
+                  FROM (
+                      SELECT id, prev_hash, LAG(current_hash) OVER (ORDER BY id) AS expected_prev
+                        FROM asset_audit_trail
+                  ) t
+                 WHERE (expected_prev IS NULL AND prev_hash <> 'GENESIS')
+                    OR (expected_prev IS NOT NULL AND prev_hash <> expected_prev)
+                """
+            )
             chain_row = cur.fetchone() or {}
 
     freshness_hours = tel_stats.get("freshness_hours")
     freshness_rounded = round(float(freshness_hours), 2) if freshness_hours is not None else None
     telemetry_fresh_ok = freshness_rounded is not None and freshness_rounded <= 48.0
+    audit_chain_valid = int(chain_row.get("broken_links", 0)) == 0
 
     return {
         "spec_version": "https://openlineage.io/spec/2-0-2/OpenLineage.json",
@@ -563,7 +574,7 @@ def get_data_lineage_and_quality(auth: AuthContext = Depends(get_auth_context)) 
             "telemetry_fresh_ok": telemetry_fresh_ok,
             "orphaned_assets_count": int(orphaned_cnt),
             "total_audit_events": int(audit_cnt),
-            "audit_chain_valid": bool(chain_row.get("is_valid", True)),
+            "audit_chain_valid": audit_chain_valid,
         },
     }
 
