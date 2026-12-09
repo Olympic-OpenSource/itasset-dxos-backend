@@ -39,6 +39,14 @@ PLUGIN_INFRA_URL = os.getenv("PLUGIN_INFRA_URL", "http://plugin-infra-provisione
 PLUGIN_FINOPS_URL = os.getenv("PLUGIN_FINOPS_URL", "http://plugin-finops-ai:8003").rstrip("/")
 DIRECT_PLUGIN_DISPATCH = os.getenv("DIRECT_PLUGIN_DISPATCH", "false").lower() == "true"
 
+
+def _get_service_secret(env_var: str, fallback_env: str = "INTERNAL_API_TOKEN") -> str:
+    return (
+        os.getenv(env_var, "").strip()
+        or os.getenv(fallback_env, "").strip()
+        or INTERNAL_API_TOKEN
+    )
+
 app = FastAPI(
     title="ITAsset DX-OS Backend Core",
     version="0.2.0",
@@ -152,21 +160,56 @@ def validate_poka_yoke_limits(req: CreateAssetRequest) -> None:
         )
 
 
-def verify_internal_token(
-    x_internal_token: Optional[str] = Header(default=None, alias="X-Internal-Token"),
+def _verify_allowed_internal_tokens(
+    provided: Optional[str],
+    allowed_env_vars: tuple[str, ...],
 ) -> str:
-    """Authenticate service-to-service calls from plugins via X-Internal-Token."""
-    if not INTERNAL_API_TOKEN:
+    """Verify X-Internal-Token against a least-privilege set of allowed service token env vars."""
+    expected_tokens = [
+        val
+        for var in allowed_env_vars
+        if (val := os.getenv(var, "").strip())
+    ]
+    if not expected_tokens and INTERNAL_API_TOKEN:
+        expected_tokens = [INTERNAL_API_TOKEN]
+    if not expected_tokens:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="INTERNAL_API_TOKEN is not configured on backend",
+            detail="Internal service token is not configured on backend",
         )
-    if not x_internal_token or not secrets.compare_digest(x_internal_token, INTERNAL_API_TOKEN):
+    if not provided or not any(secrets.compare_digest(provided, tok) for tok in expected_tokens):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-Internal-Token",
         )
-    return x_internal_token
+    return provided
+
+
+def verify_internal_token(
+    x_internal_token: Optional[str] = Header(default=None, alias="X-Internal-Token"),
+) -> str:
+    """Authenticate general internal callbacks (e.g., n8n) via X-Internal-Token."""
+    return _verify_allowed_internal_tokens(x_internal_token, ("INTERNAL_API_TOKEN",))
+
+
+def verify_iam_internal_token(
+    x_internal_token: Optional[str] = Header(default=None, alias="X-Internal-Token"),
+) -> str:
+    """Authenticate callbacks specifically from plugin-iam-lifecycle."""
+    return _verify_allowed_internal_tokens(
+        x_internal_token,
+        ("IAM_INTERNAL_TOKEN", "INTERNAL_API_TOKEN"),
+    )
+
+
+def verify_provisioner_internal_token(
+    x_internal_token: Optional[str] = Header(default=None, alias="X-Internal-Token"),
+) -> str:
+    """Authenticate callbacks specifically from plugin-infra-provisioner."""
+    return _verify_allowed_internal_tokens(
+        x_internal_token,
+        ("PROVISIONER_INTERNAL_TOKEN", "INTERNAL_API_TOKEN"),
+    )
 
 
 def _dispatch_n8n_event(event_type: str, payload: dict[str, Any], actor_id: Optional[str]) -> dict[str, Any]:
@@ -197,10 +240,17 @@ def _dispatch_n8n_event(event_type: str, payload: dict[str, Any], actor_id: Opti
         return {"status": "warning", "error": str(exc)}
 
 
-def _direct_dispatch_plugin(url: str, body: dict[str, Any]) -> dict[str, Any]:
+def _direct_dispatch_plugin(
+    url: str,
+    body: dict[str, Any],
+    webhook_secret: Optional[str] = None,
+) -> dict[str, Any]:
     """Optional direct plugin dispatch when DIRECT_PLUGIN_DISPATCH=true."""
+    headers = {"Content-Type": "application/json"}
+    if webhook_secret:
+        headers["X-DXOS-Webhook-Secret"] = webhook_secret
     try:
-        resp = httpx.post(url, json=body, timeout=15.0)
+        resp = httpx.post(url, json=body, headers=headers, timeout=15.0)
         return {
             "dispatched": True,
             "http_status": resp.status_code,
@@ -211,22 +261,72 @@ def _direct_dispatch_plugin(url: str, body: dict[str, Any]) -> dict[str, Any]:
         return {"dispatched": False, "error": str(exc)}
 
 
+def _reclaim_docker_sandbox(
+    asset_id: str,
+    container_id: Optional[str],
+    reason: str,
+) -> dict[str, Any]:
+    """Call plugin-infra-provisioner's idempotent reclaim endpoint for FinOps Saga."""
+    secret = _get_service_secret("PROVISIONER_WEBHOOK_SECRET", "N8N_WEBHOOK_SECRET")
+    headers = {
+        "Content-Type": "application/json",
+        "X-DXOS-Webhook-Secret": secret,
+    }
+    resp = httpx.post(
+        f"{PLUGIN_INFRA_URL}/webhooks/reclaim-sandbox",
+        json={
+            "asset_id": asset_id,
+            "container_id": container_id,
+            "reason": reason,
+        },
+        headers=headers,
+        timeout=15.0,
+    )
+    if not resp.is_success:
+        raise RuntimeError(
+            f"plugin-infra-provisioner reclaim failed with HTTP {resp.status_code}: {resp.text[:200]}"
+        )
+    data = resp.json()
+    if not data.get("verified"):
+        raise RuntimeError(f"plugin-infra-provisioner did not verify container removal: {data}")
+    return data
+
+
 # ---------------------------------------------------------------------------
-# Health
+# Health (Liveness & Readiness — P1-4)
 # ---------------------------------------------------------------------------
 
 
-@app.get("/health")
-def health() -> dict[str, Any]:
-    db_ok = False
+def _check_database_ready() -> bool:
     try:
         with psycopg.connect(get_pg_dsn(), connect_timeout=3) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
-                db_ok = cur.fetchone() == (1,)
+                return cur.fetchone() == (1,)
     except Exception as exc:
         logger.warning("Database health check failed: %s", exc)
-    return {"status": "ok", "service": "itasset-backend", "database_connected": db_ok}
+        return False
+
+
+@app.get("/livez")
+def livez() -> dict[str, Any]:
+    """Liveness probe — returns 200 whenever the FastAPI process is serving."""
+    return {"status": "alive", "service": "itasset-backend"}
+
+
+@app.get("/ready")
+@app.get("/health")
+def health() -> Any:
+    """Readiness & health probe — returns HTTP 503 when PostgreSQL is unreachable (P1-4)."""
+    db_ok = _check_database_ready()
+    payload = {
+        "status": "ok" if db_ok else "degraded",
+        "service": "itasset-backend",
+        "database_connected": db_ok,
+    }
+    if not db_ok:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -914,6 +1014,7 @@ def _process_request_decision(
             plugin_res = _direct_dispatch_plugin(
                 f"{PLUGIN_INFRA_URL}/webhooks/provision-approved",
                 {"actor_id": actor_username, "payload": provision_payload},
+                webhook_secret=_get_service_secret("PROVISIONER_WEBHOOK_SECRET", "N8N_WEBHOOK_SECRET"),
             )
 
     return {
@@ -1023,6 +1124,7 @@ def trigger_hr_offboard(
                 "actor_id": auth.username,
                 "payload": {"user_id": user_id, "username": target_username, "reason": body.reason},
             },
+            webhook_secret=_get_service_secret("IAM_WEBHOOK_SECRET", "N8N_WEBHOOK_SECRET"),
         )
 
     return {
@@ -1235,8 +1337,13 @@ def scan_finops(auth: AuthContext = Depends(get_auth_context)) -> Any:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only FinOps or IT_Admin can trigger FinOps AI scan",
         )
+    finops_token = _get_service_secret("FINOPS_INTERNAL_TOKEN")
     try:
-        resp = httpx.post(f"{PLUGIN_FINOPS_URL}/analyze", timeout=180.0)
+        resp = httpx.post(
+            f"{PLUGIN_FINOPS_URL}/analyze",
+            headers={"X-Service-Token": finops_token},
+            timeout=180.0,
+        )
         if not resp.is_success:
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1250,7 +1357,7 @@ def scan_finops(auth: AuthContext = Depends(get_auth_context)) -> Any:
         )
 
 
-# 7. FinOps Execute Recommendation
+# 7. FinOps Execute Recommendation (Saga / Reconciliation — P1-3)
 @app.post("/api/v1/finops/execute/{rec_id}")
 def execute_finops_recommendation(
     rec_id: str,
@@ -1290,6 +1397,93 @@ def execute_finops_recommendation(
                     detail=f"Recommendation {rec_id} is already EXECUTED",
                 )
 
+            asset_id = rec_row["asset_id"]
+            asset_row: Optional[dict[str, Any]] = None
+            container_id: Optional[str] = None
+            asset_type: Optional[str] = None
+            if asset_id:
+                cur.execute(
+                    """
+                    SELECT id::TEXT, asset_tag, asset_type, status, serial_or_external_id, specs
+                      FROM assets
+                     WHERE id = %s::UUID
+                       FOR UPDATE
+                    """,
+                    (asset_id,),
+                )
+                asset_row = cur.fetchone()
+                if asset_row:
+                    asset_type = asset_row.get("asset_type")
+                    specs = asset_row.get("specs") or {}
+                    if isinstance(specs, dict):
+                        container_id = specs.get("container_id") or None
+                    if not container_id and asset_type == "SANDBOX_CONTAINER":
+                        container_id = asset_row.get("serial_or_external_id") or None
+
+            # Phase 2 (Saga): If this is a real Docker sandbox, verify container removal
+            # via plugin-infra-provisioner BEFORE committing EXECUTED/REVOKED in PostgreSQL.
+            is_docker_sandbox = bool(container_id) or asset_type == "SANDBOX_CONTAINER"
+            remediation_mode = "SIMULATED_CLOUD_ASSET"
+            infra_verified = False
+            reclaim_status = "not_applicable"
+
+            if is_docker_sandbox and asset_id:
+                try:
+                    reclaim_res = _reclaim_docker_sandbox(
+                        asset_id=asset_id,
+                        container_id=container_id,
+                        reason=f"FinOps recommendation {rec_id} ({rec_row['recommendation_type']})",
+                    )
+                    remediation_mode = "DOCKER_CONTAINER_TERMINATED"
+                    infra_verified = True
+                    reclaim_status = str(reclaim_res.get("status", "reclaimed"))
+                except Exception as exc:
+                    # Saga reconciliation: keep recommendation OPEN & asset unchanged; record failed audit.
+                    logger.error(
+                        "FinOps Execute Saga failed for rec=%s asset=%s container=%s: %s",
+                        rec_id,
+                        asset_id,
+                        container_id,
+                        exc,
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO asset_audit_trail (
+                            asset_id, actor_id, actor_username, action, entity_type, entity_id, payload
+                        )
+                        VALUES (%s::UUID, %s::UUID, %s, %s, %s, %s, %s::JSONB)
+                        """,
+                        (
+                            asset_id,
+                            auth.user_id,
+                            auth.username,
+                            "FINOPS_EXECUTE_FAILED",
+                            "finops_recommendation",
+                            rec_id,
+                            psycopg.types.json.Jsonb(
+                                {
+                                    "recommendation_id": rec_id,
+                                    "asset_id": asset_id,
+                                    "container_id": container_id,
+                                    "error": str(exc),
+                                }
+                            ),
+                        ),
+                    )
+                    conn.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=(
+                            "Infrastructure reclaim failed before DB state transition; "
+                            "recommendation remains OPEN and can be safely retried."
+                        ),
+                    ) from exc
+            elif asset_type == "SAAS_LICENSE":
+                remediation_mode = "SAAS_LICENSE_REVOKED"
+                infra_verified = False
+                reclaim_status = "ledger_only"
+
+            # Phase 3: Commit DB state transition only after infra step is verified (or N/A)
             cur.execute(
                 """
                 UPDATE finops_recommendations
@@ -1300,7 +1494,6 @@ def execute_finops_recommendation(
                 (rec_uuid,),
             )
 
-            asset_id = rec_row["asset_id"]
             if asset_id:
                 cur.execute(
                     """
@@ -1332,6 +1525,10 @@ def execute_finops_recommendation(
                             "recommendation_id": rec_id,
                             "recommendation_type": rec_row["recommendation_type"],
                             "estimated_monthly_savings": rec_row["estimated_monthly_savings"],
+                            "remediation_mode": remediation_mode,
+                            "infra_verified": infra_verified,
+                            "container_id": container_id,
+                            "reclaim_status": reclaim_status,
                         }
                     ),
                 ),
@@ -1344,6 +1541,10 @@ def execute_finops_recommendation(
         "status": "EXECUTED",
         "asset_id": asset_id,
         "asset_status": "REVOKED" if asset_id else None,
+        "remediation_mode": remediation_mode,
+        "infra_verified": infra_verified,
+        "container_id": container_id,
+        "reclaim_status": reclaim_status,
         "audit_hash": audit_hash,
     }
 
@@ -1388,7 +1589,7 @@ def internal_decide_request(
 def orphan_user_assets(
     user_id: str,
     body: Optional[OrphanAssetsRequest] = Body(default=None),
-    _token: str = Depends(verify_internal_token),
+    _token: str = Depends(verify_iam_internal_token),
 ) -> dict[str, Any]:
     """Transition all assets assigned to user_id to ORPHANED and record audit trail."""
     req = body or OrphanAssetsRequest()
@@ -1504,7 +1705,7 @@ def orphan_user_assets(
 def mark_asset_provisioned(
     asset_id: str,
     body: ProvisionedAssetRequest,
-    _token: str = Depends(verify_internal_token),
+    _token: str = Depends(verify_provisioner_internal_token),
 ) -> dict[str, Any]:
     """Update asset to PROVISIONED, persist container_id, and record audit trail."""
     asset_uuid = _as_uuid_or_none(asset_id)
@@ -1593,7 +1794,7 @@ def mark_asset_provisioned(
 def mark_asset_revoked(
     asset_id: str,
     body: RevokedAssetRequest,
-    _token: str = Depends(verify_internal_token),
+    _token: str = Depends(verify_provisioner_internal_token),
 ) -> dict[str, Any]:
     """Update asset to REVOKED after sandbox TTL expiration and record audit trail."""
     asset_uuid = _as_uuid_or_none(asset_id)

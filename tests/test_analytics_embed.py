@@ -5,8 +5,6 @@ Authentication runs through the real `get_auth_context` dependency; only the Pos
 user lookup is faked, so role and department checks are exercised for real.
 """
 
-import base64
-import json
 import time
 from contextlib import contextmanager
 from typing import Optional
@@ -15,11 +13,15 @@ from urllib.parse import urlsplit
 
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 from app.main import app
 
 client = TestClient(app)
+
+_TEST_RSA_PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_TEST_RSA_PUBLIC_KEY = _TEST_RSA_PRIVATE_KEY.public_key()
 
 SECRET = "test-embedding-secret-0123456789abcdef0123456789abcdef"
 SITE = "https://bi.example.test"
@@ -28,18 +30,21 @@ DEPT_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 DEPT_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
 
-def _b64(obj: dict) -> str:
-    return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
-
-
-def _bearer(role: Optional[str], username: str = "user01") -> dict[str, str]:
+def _bearer(role: Optional[str], username: str = "user01", exp_offset: int = 300) -> dict[str, str]:
     claims = {
         "sub": f"kc-{username}",
         "preferred_username": username,
-        "exp": int(time.time()) + 300,
+        "iss": "http://keycloak:8080/realms/itasset-core",
+        "exp": int(time.time()) + exp_offset,
         "realm_access": {"roles": [role] if role else ["offline_access"]},
     }
-    return {"Authorization": f"Bearer {_b64({'alg': 'RS256', 'typ': 'JWT'})}.{_b64(claims)}.sig"}
+    token = jwt.encode(claims, _TEST_RSA_PRIVATE_KEY, algorithm="RS256", headers={"kid": "test-kid"})
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture(autouse=True)
+def _mock_jwks_key(monkeypatch):
+    monkeypatch.setattr("app.auth._get_signing_key", lambda _token: _TEST_RSA_PUBLIC_KEY)
 
 
 @contextmanager
@@ -130,10 +135,7 @@ def test_invalid_token_is_401(metabase_env, header):
 
 
 def test_expired_keycloak_token_is_401(metabase_env):
-    claims = {"sub": "kc-x", "preferred_username": "x", "exp": int(time.time()) - 5,
-              "realm_access": {"roles": ["FinOps"]}}
-    header = {"Authorization": f"Bearer {_b64({'alg': 'RS256'})}.{_b64(claims)}.sig"}
-    assert client.get(URL, headers=header).status_code == 401
+    assert client.get(URL, headers=_bearer("FinOps", username="x", exp_offset=-5)).status_code == 401
 
 
 def test_user_without_realm_role_is_403(metabase_env):
