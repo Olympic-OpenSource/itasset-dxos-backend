@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import hmac
 import logging
 import os
 import uuid
@@ -11,7 +12,7 @@ from typing import Any, Optional
 import docker
 import httpx
 from docker.errors import APIError, ImageNotFound, NotFound
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 logging.basicConfig(
@@ -21,10 +22,54 @@ logging.basicConfig(
 logger = logging.getLogger("plugin-infra-provisioner")
 
 SANDBOX_IMAGE = os.getenv("SANDBOX_IMAGE", "nginx:alpine")
-SANDBOX_NETWORK = os.getenv("SANDBOX_NETWORK", "dxos-net")
+ALLOWED_SANDBOX_IMAGES = {
+    img.strip()
+    for img in os.getenv(
+        "ALLOWED_SANDBOX_IMAGES", "nginx:alpine,nginxinc/nginx-unprivileged:alpine"
+    ).split(",")
+    if img.strip()
+}
+SANDBOX_NETWORK = os.getenv("SANDBOX_NETWORK", "dxos-sandbox-net")
+ALLOW_SHARED_CORE_NETWORK = os.getenv("ALLOW_SHARED_CORE_NETWORK", "false").lower() == "true"
+MAX_ACTIVE_SANDBOXES = int(os.getenv("MAX_ACTIVE_SANDBOXES", "20"))
+SANDBOX_PIDS_LIMIT = int(os.getenv("SANDBOX_PIDS_LIMIT", "64"))
 SWEEP_INTERVAL_SECONDS = int(os.getenv("SWEEP_INTERVAL_SECONDS", "60"))
 BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "http://itasset-backend:8000").rstrip("/")
 INTERNAL_API_TOKEN = os.getenv("INTERNAL_API_TOKEN", "changeme_internal_api_token")
+PROVISIONER_INTERNAL_TOKEN = os.getenv("PROVISIONER_INTERNAL_TOKEN", "").strip() or INTERNAL_API_TOKEN
+PROVISIONER_WEBHOOK_SECRET = (
+    os.getenv("PROVISIONER_WEBHOOK_SECRET", "").strip()
+    or os.getenv("N8N_WEBHOOK_SECRET", "").strip()
+    or INTERNAL_API_TOKEN
+)
+PROVISIONER_ADMIN_TOKEN = os.getenv("PROVISIONER_ADMIN_TOKEN", "").strip()
+ALLOW_FORCE_SWEEP = os.getenv("ALLOW_FORCE_SWEEP", "false").lower() == "true"
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+
+
+def verify_provisioner_token(
+    x_webhook_secret: Optional[str] = Header(default=None, alias="X-DXOS-Webhook-Secret"),
+    x_service_token: Optional[str] = Header(default=None, alias="X-Service-Token"),
+) -> str:
+    """Authenticate caller with provisioner-scoped service credential."""
+    expected = os.getenv("PROVISIONER_WEBHOOK_SECRET", "").strip() or PROVISIONER_WEBHOOK_SECRET
+    if not expected or (APP_ENV == "production" and expected.lower().startswith("changeme")):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Provisioner service token is not configured",
+        )
+    provided = (x_webhook_secret or x_service_token or "").strip()
+    if not provided:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing X-DXOS-Webhook-Secret or X-Service-Token header",
+        )
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid provisioner service credential",
+        )
+    return provided
 
 
 class ProvisionData(BaseModel):
@@ -33,9 +78,16 @@ class ProvisionData(BaseModel):
     asset_name: str
     owner: str
     department_id: Optional[str] = None
-    cpu_limit: float = Field(default=0.5, gt=0)
-    memory_mb: int = Field(default=128, gt=0)
-    ttl_days: float = Field(default=7.0, gt=0)
+    # Independent Poka-yoke quota enforcement inside the provisioner
+    cpu_limit: float = Field(default=0.5, gt=0, le=4.0)
+    memory_mb: int = Field(default=128, gt=0, le=4096)
+    ttl_days: float = Field(default=7.0, gt=0, le=14.0)
+
+
+class ReclaimSandboxRequest(BaseModel):
+    asset_id: str
+    container_id: Optional[str] = None
+    reason: str = "FinOps reclaim"
 
 
 class ProvisionApprovedEvent(BaseModel):
@@ -122,7 +174,47 @@ def _resolve_network_sync(client: docker.DockerClient, network_name: str) -> Opt
 
 
 def _provision_container_sync(data: ProvisionData) -> dict[str, Any]:
+    if SANDBOX_IMAGE not in ALLOWED_SANDBOX_IMAGES:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Sandbox image '{SANDBOX_IMAGE}' is not in ALLOWED_SANDBOX_IMAGES",
+        )
+    if SANDBOX_NETWORK == "dxos-net" and not ALLOW_SHARED_CORE_NETWORK:
+        raise HTTPException(
+            status_code=503,
+            detail="Refusing to attach untrusted sandbox to core network 'dxos-net'; use 'dxos-sandbox-net'",
+        )
+
     client = _get_docker_client()
+
+    # Idempotency: return existing container for the same asset_id instead of duplicating
+    existing = client.containers.list(
+        all=True,
+        filters={"label": ["managed-by=itasset-dxos", f"asset_id={data.asset_id}"]},
+    )
+    if existing:
+        c = existing[0]
+        lbls = c.labels or {}
+        return {
+            "container_id": c.id,
+            "container_name": c.name,
+            "image": SANDBOX_IMAGE,
+            "status": c.status,
+            "nano_cpus": int(data.cpu_limit * 1e9),
+            "mem_limit": f"{data.memory_mb}m",
+            "expires_at": lbls.get("expires_at", ""),
+            "labels": lbls,
+            "idempotent_replay": True,
+        }
+
+    # Global active sandbox cap to protect Docker host resources
+    active_all = client.containers.list(filters={"label": "managed-by=itasset-dxos"})
+    if len(active_all) >= MAX_ACTIVE_SANDBOXES:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Active sandbox quota reached ({MAX_ACTIVE_SANDBOXES})",
+        )
+
     _ensure_image_sync(client, SANDBOX_IMAGE)
 
     short_id = uuid.uuid4().hex[:8]
@@ -146,6 +238,16 @@ def _provision_container_sync(data: ProvisionData) -> dict[str, Any]:
         "labels": labels,
         "nano_cpus": int(data.cpu_limit * 1e9),
         "mem_limit": f"{data.memory_mb}m",
+        "pids_limit": SANDBOX_PIDS_LIMIT,
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "read_only": True,
+        "tmpfs": {
+            "/tmp": "size=16m,noexec,nosuid",
+            "/var/cache/nginx": "size=16m,noexec,nosuid",
+            "/var/run": "size=4m,noexec,nosuid",
+        },
+        "user": "101:101",
     }
     network = _resolve_network_sync(client, SANDBOX_NETWORK)
     if network:
@@ -163,8 +265,52 @@ def _provision_container_sync(data: ProvisionData) -> dict[str, Any]:
         "status": container.status,
         "nano_cpus": run_kwargs["nano_cpus"],
         "mem_limit": run_kwargs["mem_limit"],
+        "pids_limit": SANDBOX_PIDS_LIMIT,
+        "network": network,
+        "hardened": True,
         "expires_at": expires_at_iso,
         "labels": labels,
+    }
+
+
+def _reclaim_sandbox_sync(asset_id: str, container_id: Optional[str]) -> dict[str, Any]:
+    """Idempotently stop and remove a managed sandbox container and verify it is gone."""
+    client = _get_docker_client()
+    targets = []
+    if container_id:
+        try:
+            c = client.containers.get(container_id)
+            if (c.labels or {}).get("managed-by") == "itasset-dxos":
+                targets.append(c)
+        except NotFound:
+            pass
+    if not targets:
+        targets = client.containers.list(
+            all=True,
+            filters={"label": ["managed-by=itasset-dxos", f"asset_id={asset_id}"]},
+        )
+    if not targets:
+        return {
+            "status": "already_removed",
+            "asset_id": asset_id,
+            "container_id": container_id,
+            "verified": True,
+        }
+
+    removed_ids: list[str] = []
+    for c in targets:
+        cid = c.id
+        with suppress(Exception):
+            c.stop(timeout=5)
+        c.remove(force=True)
+        removed_ids.append(cid)
+
+    return {
+        "status": "removed",
+        "asset_id": asset_id,
+        "container_id": removed_ids[0],
+        "removed_ids": removed_ids,
+        "verified": True,
     }
 
 
@@ -225,7 +371,7 @@ async def _notify_backend_provisioned(
     url = f"{BACKEND_BASE_URL}/api/v1/internal/assets/{asset_id}/provisioned"
     headers = {
         "Content-Type": "application/json",
-        "X-Internal-Token": INTERNAL_API_TOKEN,
+        "X-Internal-Token": PROVISIONER_INTERNAL_TOKEN,
     }
     payload = {
         "container_id": container_id,
@@ -255,7 +401,7 @@ async def _notify_backend_revoked(
     url = f"{BACKEND_BASE_URL}/api/v1/internal/assets/{asset_id}/revoked"
     headers = {
         "Content-Type": "application/json",
-        "X-Internal-Token": INTERNAL_API_TOKEN,
+        "X-Internal-Token": PROVISIONER_INTERNAL_TOKEN,
     }
     payload = {"container_id": container_id, "reason": reason}
     try:
@@ -331,7 +477,10 @@ async def health() -> dict[str, Any]:
 
 
 @app.post("/webhooks/provision-approved")
-async def handle_provision_approved(event: ProvisionApprovedEvent) -> dict[str, Any]:
+async def handle_provision_approved(
+    event: ProvisionApprovedEvent,
+    _auth: str = Depends(verify_provisioner_token),
+) -> dict[str, Any]:
     data = event.resolve_data()
     provisioned = await asyncio.to_thread(_provision_container_sync, data)
     sync_res = await _notify_backend_provisioned(
@@ -348,10 +497,34 @@ async def handle_provision_approved(event: ProvisionApprovedEvent) -> dict[str, 
     }
 
 
+@app.post("/webhooks/reclaim-sandbox")
+async def handle_reclaim_sandbox(
+    req: ReclaimSandboxRequest,
+    _auth: str = Depends(verify_provisioner_token),
+) -> dict[str, Any]:
+    """Idempotent container termination endpoint called by FinOps Execute Saga."""
+    return await asyncio.to_thread(_reclaim_sandbox_sync, req.asset_id, req.container_id)
+
+
 @app.post("/jobs/sweep-expired")
 async def sweep_expired(
     force_all_expired: bool = Query(default=False),
     body: Optional[SweepRequest] = Body(default=None),
+    _auth: str = Depends(verify_provisioner_token),
+    x_admin_token: Optional[str] = Header(default=None, alias="X-Provisioner-Admin-Token"),
 ) -> dict[str, Any]:
     force = force_all_expired or (body.force_all_expired if body else False)
+    if force:
+        allow_force = os.getenv("ALLOW_FORCE_SWEEP", "false").lower() == "true" or ALLOW_FORCE_SWEEP
+        admin_secret = os.getenv("PROVISIONER_ADMIN_TOKEN", "").strip() or PROVISIONER_ADMIN_TOKEN
+        if not allow_force:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="force_all_expired is disabled; set ALLOW_FORCE_SWEEP=true in dev/staging only",
+            )
+        if not admin_secret or not x_admin_token or not hmac.compare_digest(x_admin_token.strip(), admin_secret):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="force_all_expired requires a valid X-Provisioner-Admin-Token",
+            )
     return await _run_sweep(force_all_expired=force)

@@ -4,6 +4,14 @@ networks:
   dxos-net:
     name: dxos-net
     external: true
+  dxos-sandbox-net:
+    name: dxos-sandbox-net
+    driver: bridge
+    internal: true
+  docker-control-net:
+    name: dxos-docker-control-net
+    driver: bridge
+    internal: true
 
 volumes:
   qdrant_data:
@@ -17,9 +25,14 @@ services:
     container_name: itasset-backend
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "${INTERNAL_BIND_HOST:-127.0.0.1}:8000:8000"
     environment:
+      APP_ENV: ${APP_ENV:-development}
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-changeme_internal_api_token}
+      IAM_WEBHOOK_SECRET: ${IAM_WEBHOOK_SECRET:-}
+      PROVISIONER_WEBHOOK_SECRET: ${PROVISIONER_WEBHOOK_SECRET:-}
+      FINOPS_INTERNAL_TOKEN: ${FINOPS_INTERNAL_TOKEN:-}
+      KEYCLOAK_ALLOWED_ISSUERS: ${KEYCLOAK_ALLOWED_ISSUERS:-}
       POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
       POSTGRES_DB: ${POSTGRES_DB:-itasset_dxos}
@@ -76,8 +89,11 @@ services:
     container_name: itasset-plugin-iam-lifecycle
     restart: unless-stopped
     ports:
-      - "8001:8001"
+      - "${INTERNAL_BIND_HOST:-127.0.0.1}:8001:8001"
     environment:
+      APP_ENV: ${APP_ENV:-development}
+      IAM_WEBHOOK_SECRET: ${IAM_WEBHOOK_SECRET:-}
+      IAM_INTERNAL_TOKEN: ${IAM_INTERNAL_TOKEN:-}
       KEYCLOAK_URL: ${KEYCLOAK_URL:-http://keycloak:8080}
       KEYCLOAK_REALM: ${KEYCLOAK_REALM:-itasset-core}
       KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-backend-service}
@@ -105,25 +121,70 @@ services:
     networks:
       - dxos-net
 
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    container_name: itasset-docker-socket-proxy
+    restart: unless-stopped
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /run:size=4m
+      - /tmp:size=8m
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      CONTAINERS: 1
+      POST: 1
+      IMAGES: 1
+      NETWORKS: 1
+      PING: 1
+      EXEC: 0
+      VOLUMES: 0
+      SWARM: 0
+      SECRETS: 0
+      SERVICES: 0
+      SYSTEM: 0
+      BUILD: 0
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    networks:
+      - docker-control-net
+
   plugin-infra-provisioner:
     build:
       context: ./plugins/infra-provisioner
       dockerfile: Dockerfile
     container_name: itasset-plugin-infra-provisioner
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "8002:8002"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - "${INTERNAL_BIND_HOST:-127.0.0.1}:8002:8002"
     environment:
+      APP_ENV: ${APP_ENV:-development}
+      DOCKER_HOST: tcp://docker-socket-proxy:2375
       BACKEND_BASE_URL: ${BACKEND_BASE_URL:-http://itasset-backend:8000}
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-changeme_internal_api_token}
+      PROVISIONER_INTERNAL_TOKEN: ${PROVISIONER_INTERNAL_TOKEN:-}
+      PROVISIONER_WEBHOOK_SECRET: ${PROVISIONER_WEBHOOK_SECRET:-}
+      PROVISIONER_ADMIN_TOKEN: ${PROVISIONER_ADMIN_TOKEN:-}
+      ALLOW_FORCE_SWEEP: ${ALLOW_FORCE_SWEEP:-false}
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-nginx:alpine}
-      SANDBOX_NETWORK: ${SANDBOX_NETWORK:-dxos-net}
+      SANDBOX_NETWORK: ${SANDBOX_NETWORK:-dxos-sandbox-net}
+      MAX_ACTIVE_SANDBOXES: ${MAX_ACTIVE_SANDBOXES:-20}
       SWEEP_INTERVAL_SECONDS: ${SWEEP_INTERVAL_SECONDS:-60}
     depends_on:
       itasset-backend:
         condition: service_healthy
+      docker-socket-proxy:
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health')"]
       interval: 15s
@@ -136,6 +197,7 @@ services:
           memory: 256M
     networks:
       - dxos-net
+      - docker-control-net
 
   qdrant:
     image: qdrant/qdrant:v1.13.4
@@ -143,7 +205,7 @@ services:
     profiles: ["plugin-finops"]
     restart: unless-stopped
     ports:
-      - "6333:6333"
+      - "${INTERNAL_BIND_HOST:-127.0.0.1}:6333:6333"
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
@@ -193,8 +255,11 @@ services:
     profiles: ["plugin-finops"]
     restart: unless-stopped
     ports:
-      - "8003:8003"
+      - "${INTERNAL_BIND_HOST:-127.0.0.1}:8003:8003"
     environment:
+      APP_ENV: ${APP_ENV:-development}
+      FINOPS_INTERNAL_TOKEN: ${FINOPS_INTERNAL_TOKEN:-}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-changeme_internal_api_token}
       POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
       POSTGRES_DB: ${POSTGRES_DB:-itasset_dxos}

@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import hmac
 import logging
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
 logging.basicConfig(
@@ -26,8 +28,55 @@ KEYCLOAK_AUTH_MODE = os.getenv("KEYCLOAK_AUTH_MODE", "client_credentials")
 
 BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "http://itasset-backend:8000").rstrip("/")
 INTERNAL_API_TOKEN = os.getenv("INTERNAL_API_TOKEN", "changeme_internal_api_token")
+IAM_INTERNAL_TOKEN = os.getenv("IAM_INTERNAL_TOKEN", "").strip() or INTERNAL_API_TOKEN
 N8N_ALERT_WEBHOOK_URL = os.getenv("N8N_ALERT_WEBHOOK_URL", "").strip()
 N8N_WEBHOOK_SECRET = os.getenv("N8N_WEBHOOK_SECRET", "")
+IAM_WEBHOOK_SECRET = os.getenv("IAM_WEBHOOK_SECRET", "").strip() or N8N_WEBHOOK_SECRET
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+
+_PROCESSED_EVENTS: dict[str, float] = {}
+_EVENT_TTL_SECONDS = 3600
+
+
+def _expected_iam_secret() -> str:
+    return os.getenv("IAM_WEBHOOK_SECRET", "").strip() or IAM_WEBHOOK_SECRET
+
+
+def verify_iam_webhook_token(
+    x_webhook_secret: Optional[str] = Header(default=None, alias="X-DXOS-Webhook-Secret"),
+    x_service_token: Optional[str] = Header(default=None, alias="X-Service-Token"),
+) -> str:
+    """Require a valid service-scoped secret for HR offboarding webhooks."""
+    expected = _expected_iam_secret()
+    if not expected or (APP_ENV == "production" and expected.lower().startswith("changeme")):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="IAM webhook authentication secret is not configured",
+        )
+    provided = (x_webhook_secret or x_service_token or "").strip()
+    if not provided:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing X-DXOS-Webhook-Secret or X-Service-Token header",
+        )
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid IAM webhook credential",
+        )
+    return provided
+
+
+def _record_event_once(event_id: str) -> bool:
+    """Return True if event_id is new; False if replayed within TTL window."""
+    now = time.monotonic()
+    expired = [eid for eid, ts in _PROCESSED_EVENTS.items() if now - ts > _EVENT_TTL_SECONDS]
+    for eid in expired:
+        _PROCESSED_EVENTS.pop(eid, None)
+    if event_id in _PROCESSED_EVENTS:
+        return False
+    _PROCESSED_EVENTS[event_id] = now
+    return True
 
 app = FastAPI(
     title="ITAsset DX-OS IAM Lifecycle Plugin",
@@ -149,7 +198,7 @@ async def _mark_assets_orphaned_via_backend(
     url = f"{BACKEND_BASE_URL}/api/v1/internal/users/{target_user_id}/orphan-assets"
     headers = {
         "Content-Type": "application/json",
-        "X-Internal-Token": INTERNAL_API_TOKEN,
+        "X-Internal-Token": IAM_INTERNAL_TOKEN,
     }
     body = {
         "username": event.payload.username,
@@ -214,7 +263,16 @@ async def health() -> dict[str, str]:
 
 
 @app.post("/webhooks/hr-offboard")
-async def handle_hr_offboard(event: HrOffboardEvent) -> dict[str, Any]:
+async def handle_hr_offboard(
+    event: HrOffboardEvent,
+    _auth: str = Depends(verify_iam_webhook_token),
+) -> dict[str, Any]:
+    if not _record_event_once(event.event_id):
+        return {
+            "status": "already_processed",
+            "event_id": event.event_id,
+            "idempotent_replay": True,
+        }
     kc_result = await _disable_and_logout_keycloak_user(event)
     orphan_result = await _mark_assets_orphaned_via_backend(event, kc_result["keycloak_user_id"])
     alert_result = await _send_n8n_alert(event, kc_result["keycloak_user_id"], orphan_result)
