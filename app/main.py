@@ -22,6 +22,7 @@ from app.chatbot import finops_chat_router, router as chatbot_router
 from app.finops_csv import build_finops_csv, export_filename
 from app.pricing import load_sandbox_quote
 from app.routers.analytics_embed import router as analytics_embed_router
+from app.routers.dxos_principles import router as dxos_principles_router
 from app.ttl import annotate_asset_ttl, spec_cpu_and_memory
 from plugins.invoice_compliance.router import router as invoice_router
 
@@ -55,6 +56,7 @@ app = FastAPI(
 app.include_router(chatbot_router)
 app.include_router(finops_chat_router)
 app.include_router(analytics_embed_router)
+app.include_router(dxos_principles_router)
 app.include_router(invoice_router)
 
 
