@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
-import json
 import os
-import time
 from dataclasses import dataclass
-from typing import Optional
+from functools import lru_cache
+from typing import Any, Optional
 
+import jwt
 import psycopg
 from fastapi import Header, HTTPException, status
 
 ALLOWED_ROLES = ("IT_Admin", "FinOps", "Lead", "Staff")
+ALLOWED_JWT_ALGORITHMS = ("RS256",)
 
 POSTGRES_HOST = os.getenv("POSTGRES_HOST", "postgres")
 POSTGRES_PORT = os.getenv("POSTGRES_PORT", "5432")
@@ -28,6 +28,40 @@ def get_pg_dsn() -> str:
     )
 
 
+def _get_jwks_url() -> str:
+    explicit = os.getenv("KEYCLOAK_JWKS_URL", "").strip()
+    if explicit:
+        return explicit
+    kc_url = os.getenv("KEYCLOAK_URL", "http://keycloak:8080").strip().rstrip("/")
+    realm = os.getenv("KEYCLOAK_REALM", "itasset-core").strip()
+    return f"{kc_url}/realms/{realm}/protocol/openid-connect/certs"
+
+
+def _get_allowed_issuers() -> set[str]:
+    explicit = os.getenv("KEYCLOAK_ALLOWED_ISSUERS", "").strip()
+    if explicit:
+        return {item.strip().rstrip("/") for item in explicit.split(",") if item.strip()}
+    kc_url = os.getenv("KEYCLOAK_URL", "http://keycloak:8080").strip().rstrip("/")
+    realm = os.getenv("KEYCLOAK_REALM", "itasset-core").strip()
+    return {
+        f"{kc_url}/realms/{realm}",
+        f"http://localhost:8080/realms/{realm}",
+        f"http://127.0.0.1:8080/realms/{realm}",
+        f"https://auth.103.82.27.179.nip.io/realms/{realm}",
+    }
+
+
+@lru_cache(maxsize=4)
+def _get_jwk_client(jwks_url: str) -> jwt.PyJWKClient:
+    return jwt.PyJWKClient(jwks_url, cache_keys=True, lifespan=300, timeout=5)
+
+
+def _get_signing_key(token: str) -> Any:
+    """Resolve the RSA public key for the token's `kid` from Keycloak JWKS."""
+    client = _get_jwk_client(_get_jwks_url())
+    return client.get_signing_key_from_jwt(token).key
+
+
 @dataclass(frozen=True)
 class AuthContext:
     user_id: Optional[str]
@@ -38,17 +72,8 @@ class AuthContext:
     department_id: Optional[str]
 
 
-def _b64url_decode_json(segment: str) -> dict:
-    padding = "=" * ((4 - len(segment) % 4) % 4)
-    raw = base64.urlsafe_b64decode(segment + padding)
-    data = json.loads(raw.decode("utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("JWT segment is not a JSON object")
-    return data
-
-
 def decode_bearer_claims(authorization: Optional[str]) -> dict:
-    """Decode JWT claims from Authorization: Bearer <token> header (verified upstream by APISIX)."""
+    """Verify RS256 JWT signature (JWKS), issuer, expiry and required claims independently."""
     if not authorization:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -62,27 +87,67 @@ def decode_bearer_claims(authorization: Optional[str]) -> dict:
         )
 
     token = parts[1].strip()
-    segments = token.split(".")
-    if len(segments) != 3:
+    if len(token.split(".")) != 3:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Malformed JWT token",
         )
 
     try:
-        _b64url_decode_json(segments[0])
-        claims = _b64url_decode_json(segments[1])
+        header = jwt.get_unverified_header(token)
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Invalid JWT header: {exc}",
+        ) from exc
+
+    alg = str(header.get("alg") or "")
+    if alg not in ALLOWED_JWT_ALGORITHMS:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Unsupported JWT algorithm '{alg}'; RS256 is required",
+        )
+
+    try:
+        signing_key = _get_signing_key(token)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid JWT encoding: {exc}",
+            detail="Unable to verify JWT signing key against JWKS",
         ) from exc
 
-    exp = claims.get("exp")
-    if isinstance(exp, (int, float)) and exp < time.time():
+    expected_aud = os.getenv("KEYCLOAK_EXPECTED_AUDIENCE", "").strip()
+    decode_options: dict[str, Any] = {
+        "require": ["exp", "sub", "iss"],
+        "verify_signature": True,
+        "verify_exp": True,
+        "verify_aud": bool(expected_aud),
+    }
+    decode_kwargs: dict[str, Any] = {
+        "algorithms": list(ALLOWED_JWT_ALGORITHMS),
+        "options": decode_options,
+    }
+    if expected_aud:
+        decode_kwargs["audience"] = expected_aud
+
+    try:
+        claims = jwt.decode(token, signing_key, **decode_kwargs)
+    except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="JWT token has expired",
+        ) from exc
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Invalid JWT signature or claims: {exc}",
+        ) from exc
+
+    issuer = str(claims.get("iss") or "").rstrip("/")
+    if issuer not in _get_allowed_issuers():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="JWT issuer is not trusted",
         )
 
     if not claims.get("sub") or not claims.get("preferred_username"):
@@ -118,14 +183,12 @@ def apply_rls_context(cur: psycopg.Cursor, auth: AuthContext) -> None:
 def get_auth_context(
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
 ) -> AuthContext:
-    """FastAPI dependency resolving JWT claims and PostgreSQL user/department context."""
+    """FastAPI dependency resolving verified JWT claims and PostgreSQL user/department context."""
     claims = decode_bearer_claims(authorization)
     sub = str(claims["sub"])
     username = str(claims["preferred_username"])
     primary_role, matched_roles = extract_primary_role(claims)
 
-    db_user_id: Optional[str] = None
-    db_department_id: Optional[str] = None
     with psycopg.connect(get_pg_dsn(), connect_timeout=5) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -139,13 +202,17 @@ def get_auth_context(
                 (sub, username, sub),
             )
             row = cur.fetchone()
-            if row:
-                db_user_id, db_department_id, is_active = row[0], row[1], row[2]
-                if is_active is False:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="User account is deactivated or offboarded",
-                    )
+            if not row:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="User account is not registered in ITAsset DX-OS directory",
+                )
+            db_user_id, db_department_id, is_active = row[0], row[1], row[2]
+            if is_active is False:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="User account is deactivated or offboarded",
+                )
 
     return AuthContext(
         user_id=db_user_id,

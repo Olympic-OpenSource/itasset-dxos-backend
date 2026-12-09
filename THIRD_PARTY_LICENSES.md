@@ -14,6 +14,7 @@ Tài liệu liệt kê thư viện Python, container image, mô hình AI và d�
 | `python:3.12-slim` | Dockerfile Backend và 3 Plugin | Python: PSF-2.0; thành phần Debian: theo từng gói | Base image, không chỉnh sửa |
 | `ollama/ollama:0.5.13` | `docker-compose.yml` (profile `plugin-finops`) | MIT (đã đối chiếu LICENSE của kho `ollama/ollama`) | Chạy độc lập, giao tiếp qua HTTP |
 | `qdrant/qdrant:v1.13.4` | `docker-compose.yml` (profile `plugin-finops`) | Apache-2.0 (đã đối chiếu LICENSE của kho `qdrant/qdrant`) | Chạy độc lập, giao tiếp qua HTTP/gRPC |
+| `tecnativa/docker-socket-proxy:0.3.0` | `docker-compose.yml` (profile `plugin-infra`) | Apache-2.0 | Proxy phân quyền tối thiểu cho Docker API (`EXEC=0`, `VOLUMES=0`, `SWARM=0`), cách ly `plugin-infra-provisioner` khỏi raw `/var/run/docker.sock` |
 
 ## 2. Thư viện Python — phụ thuộc trực tiếp (khai báo trong `requirements*.txt`)
 
@@ -27,7 +28,8 @@ Tài liệu liệt kê thư viện Python, container image, mô hình AI và d�
 | `minio` | `7.2.15` | Apache Software License | https://github.com/minio/minio-py | Client S3 API: nạp quy chế vào MinIO (scripts/ingest_policies.py); lưu PDF hóa đơn vào bucket `invoices` và ký presigned URL 2 giờ (plugins/invoice_compliance) |
 | `psycopg` | `3.2.3` | LGPL-3.0-or-later (GNU LGPLv3) | https://psycopg.org/psycopg3/ | Driver PostgreSQL (kèm `psycopg-binary`) (Backend Core, finops-ai) |
 | `pydantic` | `2.10.3` | MIT License | https://github.com/pydantic/pydantic | Kiểm định schema Request/Response và Poka-yoke (Backend Core và 3 Plugin) |
-| `PyJWT` | `2.10.1` | MIT License | https://github.com/jpadilla/pyjwt | Ký JWT HS256 cho Metabase Signed Embedding (`GET /api/v1/analytics/embedded-url`, Backend Core) |
+| `PyJWT` | `2.10.1` | MIT License | https://github.com/jpadilla/pyjwt | Xác minh JWT RS256 (JWKS Keycloak) và ký JWT HS256 cho Metabase Signed Embedding (Backend Core) |
+| `cryptography` | `44.0.1` | Apache-2.0 OR BSD-3-Clause | https://github.com/pyca/cryptography | Backend mật mã cho PyJWT xác minh chữ ký RS256 qua JWKS Keycloak (`app/auth.py`) |
 | `reportlab` | `4.5.1` | BSD License (metadata: "BSD license (see license.txt for details), Copyright (c) 2000-2025, ReportLab Inc.") | https://www.reportlab.com/ | Dựng PDF bảng kê hóa đơn FinOps (plugins/invoice_compliance) |
 | `qdrant-client` | `1.13.3` | Apache Software License | https://github.com/qdrant/qdrant-client | Client Vector DB Qdrant (finops-ai, scripts/ingest_policies.py) |
 | `uvicorn` | `0.32.1` | BSD License | https://www.uvicorn.org/ | ASGI server (Backend Core và 3 Plugin) |

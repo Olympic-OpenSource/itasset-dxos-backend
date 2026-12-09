@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
-import json
 from unittest.mock import MagicMock, patch
 
 import httpx
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 from app.auth import AuthContext, decode_bearer_claims, get_auth_context
@@ -12,11 +12,13 @@ from app.main import app
 
 client = TestClient(app)
 
+_TEST_RSA_PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_TEST_RSA_PUBLIC_KEY = _TEST_RSA_PRIVATE_KEY.public_key()
+
 
 def _make_jwt(payload: dict) -> str:
-    header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()).decode().rstrip("=")
-    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
-    return f"{header}.{body}.signature"
+    body = {"iss": "http://keycloak:8080/realms/itasset-core", **payload}
+    return jwt.encode(body, _TEST_RSA_PRIVATE_KEY, algorithm="RS256", headers={"kid": "test-kid"})
 
 
 def _staff_ctx() -> AuthContext:
@@ -77,7 +79,8 @@ def test_decode_bearer_claims_valid_jwt() -> None:
             "exp": 4102444800,
         }
     )
-    claims = decode_bearer_claims(f"Bearer {token}")
+    with patch("app.auth._get_signing_key", return_value=_TEST_RSA_PUBLIC_KEY):
+        claims = decode_bearer_claims(f"Bearer {token}")
     assert claims["preferred_username"] == "staff01"
 
 
@@ -293,7 +296,10 @@ def test_get_auth_context_blocks_offboarded_inactive_user_and_allows_active_user
         False,
     )
     app.dependency_overrides.clear()
-    with patch("app.auth.psycopg.connect", return_value=mock_auth_conn):
+    with (
+        patch("app.auth._get_signing_key", return_value=_TEST_RSA_PUBLIC_KEY),
+        patch("app.auth.psycopg.connect", return_value=mock_auth_conn),
+    ):
         resp_blocked = client.get("/api/v1/assets", headers={"Authorization": f"Bearer {token}"})
         assert resp_blocked.status_code == 403
         assert resp_blocked.json()["detail"] == "User account is deactivated or offboarded"
@@ -311,6 +317,7 @@ def test_get_auth_context_blocks_offboarded_inactive_user_and_allows_active_user
     mock_main_conn.cursor.return_value.__enter__.return_value = mock_main_cur
 
     with (
+        patch("app.auth._get_signing_key", return_value=_TEST_RSA_PUBLIC_KEY),
         patch("app.auth.psycopg.connect", return_value=mock_auth_conn),
         patch("app.main.psycopg.connect", return_value=mock_main_conn),
     ):
