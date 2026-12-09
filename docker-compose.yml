@@ -126,9 +126,13 @@ services:
     container_name: itasset-docker-socket-proxy
     restart: unless-stopped
     privileged: false
-    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
       - /run:size=4m
+      - /tmp:size=8m
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
