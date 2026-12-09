@@ -4,6 +4,20 @@
 
 Tất cả các thay đổi đáng chú ý của kho lưu trữ **`itasset-dxos-backend`** (Lớp 3 — Domain API, Plugins & Dữ liệu mở trong hệ sinh thái **ITAsset & FinOps DX-OS — OLP PMNM 2026**) được ghi nhận theo chuẩn [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) và [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-09
+
+### Security Hardening (P0-1..P0-4 & P1-1..P1-4)
+- **Xác thực độc lập JWT RS256 & Fail-closed DB (`app/auth.py`):** Xác minh chữ ký RS256 qua Keycloak JWKS (`PyJWKClient` + `cryptography==44.0.1`), chặn tuyệt đối `alg=none`/HS256/issuer lạ (`401`) và từ chối (`403`) tài khoản chưa đăng ký hoặc đã offboard trong PostgreSQL.
+- **Token riêng từng Plugin & Docker Socket Proxy (`docker-compose.yml`, `plugins/*`):** Tách token xác thực theo từng service (`IAM_WEBHOOK_SECRET`, `IAM_INTERNAL_TOKEN`, `PROVISIONER_WEBHOOK_SECRET`, `PROVISIONER_INTERNAL_TOKEN`, `PROVISIONER_ADMIN_TOKEN`, `FINOPS_INTERNAL_TOKEN`), chống replay `event_id` ở IAM, khóa `force_all_expired=true`, gỡ mount raw `/var/run/docker.sock` thay bằng `tecnativa/docker-socket-proxy:0.3.0` trên mạng `docker-control-net` (`internal: true`, `EXEC=0, VOLUMES=0, SWARM=0`), cách ly sandbox sang `dxos-sandbox-net` với `cap_drop=["ALL"]`, `no-new-privileges:true`, `read_only=True`, `pids_limit=64`, non-root `101:101`.
+- **FinOps AI chính xác & Saga đối soát (`plugins/finops-ai/main.py`, `app/main.py`):** Lọc telemetry chặt theo `NOW() - 14 days` kèm độ mới `<= 48h`, độ phủ `>= 14` ngày và chặn máy chủ mới tăng tải 24h (`seed_data.py` tự động tịnh tiến mốc telemetry về ngày hiện tại); RAG Qdrant không bịa trích dẫn khi offline (`rag_verified=false`); triển khai Saga đối soát cho `POST /api/v1/finops/execute/{rec_id}` gọi `POST /webhooks/reclaim-sandbox` idempotent trước khi ghi DB; `/health` & `/ready` trả `HTTP 503` khi PostgreSQL mất kết nối (tách `/livez`).
+
+### Added — 4 Nguyên lý kỹ thuật DX-OS (`app/routers/dxos_principles.py`)
+- **(i) Cold Lakehouse:** `POST /api/v1/datalake/archive` & `GET /api/v1/datalake/archives` đóng băng lịch sử `telemetry_metrics` & `asset_audit_trail` thành `.jsonl.gz` + `manifest.json` (SHA-256) đẩy lên MinIO bucket `datalake-cold`.
+- **(ii) IT/OT Digital Twin (ETSI NGSI-LD 1.8):** `GET /ngsi-ld/v1/entities`, `GET /ngsi-ld/v1/entities/{entity_id}` (`application/ld+json`) & `POST /ngsi-ld/v1/telemetry/ingest`.
+- **(iii) Data Governance & OpenLineage:** `GET /api/v1/governance/lineage` trả đồ thị phả hệ OpenLineage 2.0 + chỉ số chất lượng dữ liệu thời gian thực.
+- **(iv) Malware Quarantine:** `POST /api/v1/security/scan-file` tích hợp ClamAV `INSTREAM` (TCP 3310) + lớp chặn tức thì chữ ký EICAR và tệp thực thi giả mạo (`HTTP 422`).
+- **Kiểm thử tự động:** Bổ sung `tests/test_security_hardening_p0_p1.py` và `tests/test_dxos_four_principles.py` — nâng tổng số kiểm thử Backend lên **162/162 PASS**.
+
 ## [1.1.0] - 2026-12-08
 
 ### Added & Changed
